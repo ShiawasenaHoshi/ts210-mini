@@ -1,0 +1,122 @@
+#!/bin/sh
+# One long-running service, started (and restarted when it dies) by init via /etc/inittab.
+# Disabled services, or ones with nothing to do, sleep instead of exiting so init does not spin.
+. /etc/ts210.conf
+export TZ
+idle() { while :; do sleep 3600; done; }   # busybox sleep rejects huge numbers
+# File services start only once the data volume is mounted and shares are configured.
+wait_shares() {
+  # data-ready is written by S30ts210-storage after the mount and the share configs exist.
+  while [ ! -f /run/ts210/data-ready ]; do sleep 1; done
+  # Fail closed: no file service without a loaded firewall (when FIREWALL=1).
+  while [ ! -f /run/ts210/fw-ok ]; do sleep 1; done
+  # Not while ts210-update writes the flash (the file holds its PID, so a dead updater blocks nothing).
+  while read -r u 2>/dev/null < /run/ts210/updating && kill -0 "$u" 2>/dev/null; do sleep 1; done
+}
+case "$1" in
+dropbear)
+  # No host key in the image: every NAS makes its own on the first boot. ts210-config save (key
+  # pairing does it too) keeps it across reboots.
+  HK=/etc/dropbear/dropbear_ed25519_host_key
+  if [ ! -s $HK ]; then
+    mkdir -p /etc/dropbear; rm -f $HK $HK.new
+    dropbearkey -t ed25519 -f $HK.new >/dev/null 2>&1 && mv $HK.new $HK && logger -t ssh "new host key made"
+  fi
+  # Only the listening daemon is shielded from the OOM killer; sessions reset to 0 in /etc/profile.
+  echo -1000 > /proc/self/oom_score_adj
+  exec /usr/sbin/dropbear -F -s -j -k -r $HK ;;
+watchdog)
+  [ -c /dev/watchdog ] || idle
+  # Never the OOM killer's pick (a long e2fsck on swap): a killed feeder means a reset.
+  echo -1000 > /proc/self/oom_score_adj
+  /sbin/watchdog -F -T 15 -t 5 /dev/watchdog
+  sleep 5; exit 1 ;;
+ts210d)
+  t=$PIC_TTY
+  if [ "$t" = auto ]; then
+    # The PIC is on UART1 of the QNAP board; anywhere else (QEMU tests) use the second PL011.
+    if grep -q qnap /proc/device-tree/compatible 2>/dev/null; then t=/dev/ttyS1; else t=/dev/ttyAMA1; fi
+  fi
+  [ -c "$t" ] || idle
+  q=; [ "$QUIET" = 1 ] && q=-q
+  w=; [ "${PIC_WOL_CMDS:-0}" = 1 ] && w=-w
+  exec /usr/sbin/ts210d -d "$t" -a "$AUTOPOWER" -H "${HOT_SHUTDOWN:-120}" $q $w ;;
+rsyncd)
+  [ "$RSYNC" = 1 ] || idle
+  wait_shares
+  exec /usr/bin/rsync --daemon --no-detach --config=/run/ts210/rsyncd.conf ;;
+ksmbd)
+  [ "$SMB" = 1 ] && [ -e /sys/class/ksmbd-control ] || idle
+  wait_shares
+  /usr/sbin/ksmbd.mountd -n -C /etc/ksmbd/ksmbd.conf
+  sleep 5; exit 1 ;;
+mountd)
+  [ "$NFS" = 1 ] && grep -q " /proc/fs/nfsd " /proc/mounts || idle
+  wait_shares
+  exportfs -ra
+  # NFSv4 grace period: after nfsd starts it refuses OPEN for gracetime (default 90 s) so old
+  # clients can reclaim locks. We keep no client-tracking database and serve mostly read-only,
+  # so there is nothing to reclaim: a 90 s stall after every WoL wake-up buys nothing.
+  # 10 s is the kernel minimum; it must be set before the first nfsd thread starts.
+  if [ "$(cat /proc/fs/nfsd/threads 2>/dev/null || echo 0)" -eq 0 ]; then
+    echo 10 > /proc/fs/nfsd/nfsv4gracetime 2>/dev/null
+    rpc.nfsd -N 3 -U 4 2>/tmp/nfsd.err
+  fi
+  if [ "$(cat /proc/fs/nfsd/threads 2>/dev/null || echo 0)" -eq 0 ]; then
+    logger -p daemon.err -t nfs "nfsd did not start: $(cat /tmp/nfsd.err 2>/dev/null)"
+    sleep 30; exit 1
+  fi
+  exec /usr/sbin/rpc.mountd -F -N 2 -N 3 ;;
+mdmon)
+  while ! grep -q '^md' /proc/mdstat 2>/dev/null; do sleep 30; done
+  exec /sbin/mdadm --monitor --scan --program=/usr/libexec/ts210-alert ;;
+smartd)
+  while [ ! -f /run/ts210/storage-done ]; do sleep 5; done
+  ls /dev/sd? >/dev/null 2>&1 || idle
+  exec /usr/sbin/smartd -n -q never -c /etc/smartd.conf ;;
+ntpd)
+  [ -n "$NTP_SERVER" ] || idle
+  exec /usr/sbin/ntpd -n -p "$NTP_SERVER" -S /usr/libexec/ts210-ntp-synced ;;
+idle)
+  [ "${IDLE_POWEROFF:-0}" -gt 0 ] || idle
+  exec /usr/libexec/ts210-idle ;;
+zcip)
+  # Link-local 169.254.x.x next to DHCP/fallback: a LAN without DHCP still reaches the NAS.
+  [ "${LINKLOCAL:-1}" = 1 ] || idle
+  while ! ip link show eth0 2>/dev/null | grep -q "state UP"; do sleep 2; done
+  exec /sbin/zcip -f eth0 /usr/libexec/ts210-zcip ;;
+mdnsd)
+  # Answers ts210.local and announces SSH and SMB (mDNS, UDP 5353, LAN only).
+  [ "${MDNS:-1}" = 1 ] || idle
+  while [ ! -f /run/ts210/fw-ok ]; do sleep 1; done
+  # Never announce the fallback address (only reachable on a direct cable; local patch to mdnsd):
+  # a DHCP address, else the link-local one, is what ts210.local resolves to.
+  export MDNSD_IGNORE_IPV4="${FALLBACK_IP%/*}"
+  exec /usr/sbin/mdnsd -n -l notice /etc/mdns.d ;;
+spindown)
+  # The disks ignore their own standby timer: put them to sleep after SPINDOWN of no I/O.
+  # It also watches disk temperature (DISK_HOT), so it runs even with SPINDOWN=0.
+  while [ ! -f /run/ts210/storage-done ]; do sleep 5; done
+  exec /usr/libexec/ts210-spindown ;;
+link)
+  # Cable moved to another network without a reboot: on carrier down->up renew DHCP, restart
+  # zcip and make mdnsd look at the addresses again.
+  prev=1
+  while :; do
+    c=$(cat /sys/class/net/eth0/carrier 2>/dev/null || echo 0)
+    if [ "$c" = 1 ] && [ "$prev" = 0 ]; then
+      logger -t net "link up again: renewing DHCP, restarting link-local, refreshing mDNS"
+      [ -f /run/udhcpc.eth0.pid ] && kill -USR1 "$(cat /run/udhcpc.eth0.pid)" 2>/dev/null
+      killall zcip 2>/dev/null; killall -HUP mdnsd 2>/dev/null
+    fi
+    prev=$c; sleep 3
+  done ;;
+statlog)
+  # Memory, write cache, disk I/O and NIC drops every STATLOG seconds into /run/ts210/statlog.
+  [ "${STATLOG:-5}" -gt 0 ] || idle
+  exec /usr/libexec/ts210-statlog "${STATLOG:-5}" ;;
+buttons)
+  [ -c /dev/input/event0 ] || idle
+  exec /usr/libexec/ts210-buttons /dev/input/event0 ;;
+esac
+idle

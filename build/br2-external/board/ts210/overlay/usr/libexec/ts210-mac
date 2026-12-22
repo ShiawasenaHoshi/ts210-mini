@@ -1,0 +1,11 @@
+#!/bin/sh
+# Print the factory MAC address of this unit, as QTS left it in the "NAS Config" flash partition.
+#   ts210-mac [FILE]      FILE: read a partition image instead (tests)
+# U-Boot's own ethaddr is a Marvell placeholder on this board, so it cannot be used. Only addresses
+# from QNAP's ranges count, and only if all of them agree: a wrong MAC is worse than none.
+P=${1:-$(awk -F: '/"NAS Config"/ {print "/dev/" $1}' /proc/mtd 2>/dev/null)}
+[ -n "$P" ] && [ -r "$P" ] || exit 1
+m=$(tr -c '0-9A-Fa-f:' '\n' < "$P" | grep -E '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$' | tr 'A-F' 'a-f' \
+  | grep -E '^(00:08:9b|24:5e:be):' | sort -u)
+[ "$(printf '%s\n' "$m" | grep -c .)" = 1 ] || exit 1
+echo "$m"

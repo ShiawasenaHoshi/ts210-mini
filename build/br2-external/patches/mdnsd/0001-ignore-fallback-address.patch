@@ -1,0 +1,13 @@
+--- a/src/addr.c
++++ b/src/addr.c
+@@ -169,6 +169,11 @@
+ 		if (inet_pton(ifa->ifa_addr->sa_family, buf, &ina) <= 0)
+ 			continue;
+ 
++		/* ts210: never announce the fixed fallback address (reachable only on a direct cable). */
++		if (ifa->ifa_addr->sa_family == AF_INET && getenv("MDNSD_IGNORE_IPV4") &&
++		    !strcmp(buf, getenv("MDNSD_IGNORE_IPV4")))
++			continue;
++
+ 		if (!iface)
+ 			iface = iface_find(ifa->ifa_name);

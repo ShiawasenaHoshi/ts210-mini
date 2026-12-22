@@ -1,0 +1,37 @@
+#!/bin/sh
+# udhcpc hook (S41ts210-net). Manages only the address that DHCP gave; FALLBACK_IP is never touched
+# (busybox's default script would replace or flush every address on the interface).
+. /etc/ts210.conf
+S=/run/ts210-dhcp
+old=$(cat $S 2>/dev/null)
+case "$1" in
+deconfig)
+  [ -n "$old" ] && ip addr del "$old" dev "$interface" 2>/dev/null
+  rm -f $S
+  ip link set "$interface" up
+  killall -HUP mdnsd 2>/dev/null
+  ;;
+bound|renew)
+  new="$ip/${mask:-24}"
+  # DHCP handed out exactly the fallback address: it is already there and must never be removed.
+  if [ "$new" = "$FALLBACK_IP" ]; then
+    [ -n "$old" ] && [ "$old" != "$new" ] && ip addr del "$old" dev "$interface" 2>/dev/null
+    rm -f $S; logger -t net "DHCP $1: got the fallback address $new"; exit 0
+  fi
+  [ -n "$old" ] && [ "$old" != "$new" ] && ip addr del "$old" dev "$interface" 2>/dev/null
+  ip addr replace "$new" dev "$interface"
+  echo "$new" > $S
+  gw=${router%% *}
+  if [ -n "$gw" ]; then ip route replace default via "$gw" dev "$interface"
+  else ip route del default dev "$interface" 2>/dev/null; fi
+  [ "$1" = bound ] || [ "$old" != "$new" ] && {
+    killall -HUP mdnsd 2>/dev/null
+    logger -t net "DHCP $1: $new${gw:+ via $gw}"
+    arping -U -c 2 -I "$interface" "$ip" >/dev/null 2>&1 &
+  }
+  ;;
+leasefail|nak)
+  logger -p daemon.warn -t net "DHCP $1 on $interface (the fallback address stays up)"
+  ;;
+esac
+exit 0

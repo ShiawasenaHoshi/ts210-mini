@@ -1,0 +1,78 @@
+#!/bin/sh
+# Key pairing mode (started by holding the USB Copy button 5 s, see ts210-buttons).
+# For 10 minutes a second SSH server on port 2222 lets the user "pair" in WITHOUT a password and
+# without a key; its only possible command (ts210-pair-take) hands over ONE public key on stdin:
+#     ssh -p 2222 pair@ts210.local < ~/.ssh/id_ed25519.pub      (password prompt: just Enter)
+# The NAS beeps once; the owner CONFIRMS with a short press of USB Copy within 60 s. Only then
+# the key goes to root's authorized_keys and to the flash (two beeps). A second key sent while
+# one waits is refused and told so: if the owner's own attempt is refused, someone else was
+# faster, and the owner simply does not confirm. USB LED blinks while the mode is open.
+#   ts210-pair start [SECONDS]   (default 600)
+set -u
+A=/run/ts210-pair.active D=/run/ts210-pair PID=/run/ts210-pair.pid C=/run/ts210-pair.confirm
+cmd() { [ -p /run/ts210d.cmd ] && timeout 3 sh -c "printf '%s\n' '$1' > /run/ts210d.cmd" 2>/dev/null; }
+log() { logger -t ts210-pair "$*"; echo "ts210-pair: $*"; }
+shadow_pw() { sed -i "s/^pair:[^:]*:/pair:$1:/" /etc/shadow; }   # "" = blank (with -B), "*" = locked
+# One line, a known key type, base64 whose embedded type name matches (not just any base64).
+valid_key() { # FILE
+  [ "$(grep -c . "$1")" = 1 ] || return 1
+  grep -qE '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+=*( [^[:cntrl:]]*)?$' "$1" || return 1
+  t=$(cut -d' ' -f1 "$1")
+  [ "$(cut -d' ' -f2 "$1" | base64 -d 2>/dev/null | head -c $((4 + ${#t})) | tail -c ${#t})" = "$t" ]
+}
+cleanup() {
+  trap - EXIT INT TERM HUP
+  [ -f $PID ] && kill "$(cat $PID)" 2>/dev/null
+  shadow_pw '*'
+  rm -rf $A $PID $D $C
+  /etc/init.d/S80ts210-firewall start            # ruleset without port 2222
+  cmd "usb off"
+}
+[ "${1:-}" = start ] || { echo "usage: ts210-pair start [SECONDS]" >&2; exit 1; }
+LIMIT=${2:-600}
+if [ -e $A ]; then
+  # A pairing run killed with SIGKILL leaves its marker: take over only if its process is gone.
+  if kill -0 "$(cat $A 2>/dev/null)" 2>/dev/null; then log "already active"; exit 0; fi
+  log "cleaning up a stale pairing run"; cleanup
+fi
+echo $$ > $A
+trap 'cleanup' EXIT
+trap 'exit 0' INT TERM HUP
+mkdir -p $D && chown pair:pair $D && chmod 700 $D
+rm -f $C
+shadow_pw ''
+/etc/init.d/S80ts210-firewall start              # adds port 2222 while $A exists
+HK=$(ls /etc/dropbear/dropbear_*_host_key 2>/dev/null | head -1)
+# -B blank password for "pair" only (-w: no root), no forwarding, the one forced command.
+/usr/sbin/dropbear -F -E -p 2222 -B -w -j -k -P $PID ${HK:+-r "$HK"} -c /usr/libexec/ts210-pair-take 2>/dev/null &
+cmd "usb 8hz"; cmd "buzzer short"
+log "open for ${LIMIT}s: ssh -p 2222 pair@<address> < your-key.pub, then a short press on USB Copy"
+i=0 result=timeout
+while [ $i -lt "$LIMIT" ]; do
+  if [ -f $D/key ]; then
+    if ! valid_key $D/key; then log "rejected: not a single valid public key line"; rm -rf $D/key $D/taken $C; sleep 1; i=$((i + 1)); continue; fi
+    mv $D/key $D/pending                         # ts210-pair-take refuses further keys now
+    log "key received: $(cut -d' ' -f1,3- $D/pending); waiting 60 s for a short press on USB Copy"
+    cmd "buzzer short"
+    j=0                                          # a press since the key was handed over counts
+    while [ $j -lt 60 ] && [ ! -e $C ]; do sleep 1; j=$((j + 1)); done
+    if [ ! -e $C ]; then log "not confirmed on the box: key discarded, pairing closed"; result=unconfirmed; break; fi
+    # Through ts210-config: the same checks, and a key revoked earlier is taken off the revocation
+    # list (otherwise the next boot would drop it again).
+    if ! /usr/sbin/ts210-config key add "$(cat $D/pending)" >/dev/null 2>&1; then
+      log "key not accepted by ts210-config: discarded"; result=unsaved; break
+    fi
+    log "key added: $(cut -d' ' -f1,3- $D/pending)"
+    if /usr/sbin/ts210-config save >/dev/null 2>&1; then log "saved to the flash"; result=saved
+    else log "WARNING: key active but NOT saved to the flash (lost at reboot)"; result=unsaved; fi
+    break
+  fi
+  sleep 1; i=$((i + 1))
+done
+cleanup
+case $result in
+saved) cmd "buzzer short"; sleep 1; cmd "buzzer short" ;;
+timeout) log "closed: no key within ${LIMIT}s"; cmd "buzzer long" ;;
+*) cmd "buzzer long" ;;
+esac
+exit 0

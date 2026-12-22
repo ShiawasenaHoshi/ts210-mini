@@ -1,0 +1,13 @@
+M25P128 (QNAP TS-210 flash): declare block-protection support so the kernel can clear the
+chip-wide protection U-Boot sets (MTD_SPI_NOR_SWP_DISABLE) and remote updates can write the flash.
+
+--- a/drivers/mtd/spi-nor/micron-st.c
++++ b/drivers/mtd/spi-nor/micron-st.c
+@@ -307,6 +307,7 @@
+ 		.name = "m25p128",
+ 		.sector_size = SZ_256K,
+ 		.size = SZ_16M,
++		.flags = SPI_NOR_HAS_LOCK,
+ 	}, {
+ 		.id = SNOR_ID(0x20, 0x40, 0x11),
+ 		.name = "m45pe10",

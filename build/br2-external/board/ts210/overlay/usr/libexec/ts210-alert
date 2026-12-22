@@ -1,0 +1,11 @@
+#!/bin/sh
+# Called by mdadm --monitor and smartd on trouble: log it and show it on the box itself.
+# mdadm passes: EVENT DEVICE [COMPONENT]; smartd sets SMARTD_* variables.
+msg="$*"; [ -n "${SMARTD_MESSAGE:-}" ] && msg="SMART ${SMARTD_DEVICE:-}: $SMARTD_MESSAGE"
+case "$1" in NewArray|SparesMissing|TestMessage) logger -p daemon.info -t ts210-alert "$msg"; exit 0 ;; esac
+logger -p daemon.crit -t ts210-alert "$msg"
+if [ -p /run/ts210d.cmd ]; then
+  # alert = sticky red LED in ts210d; never block if ts210d is not reading right now.
+  timeout 3 sh -c "printf 'alert\\nbuzzer long\\n' > /run/ts210d.cmd" 2>/dev/null
+fi
+exit 0

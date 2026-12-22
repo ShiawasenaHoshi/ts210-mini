@@ -1,0 +1,7 @@
+#!/bin/sh
+# System time from the board RTC (S-35390A) before anything logs or checks dates.
+[ "$1" = start ] || exit 0
+. /etc/ts210.conf
+echo "$TZ" > /etc/TZ
+[ -c /dev/rtc0 ] && TZ="$RTC_TZ" hwclock -s -l 2>/dev/null && logger -t clock "time from RTC: $(date)"
+exit 0

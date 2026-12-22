@@ -1,0 +1,152 @@
+#!/bin/sh
+# Disks in the BACKGROUND, so network and SSH never wait for a slow or dying disk.
+# Arrays are always assembled read-only; only the arrays on partitions 2 and 3 (mdadm.conf).
+# DISKS_RO=1: every disk is also flagged read-only and the data volume is mounted ro,noload
+# (no ext4 journal replay). DISKS_RO=0: only the data array is switched to read-write (it gets an
+# internal write-intent bitmap, so a power cut costs a short resync, not hours), the volume is
+# mounted rw unless ext4 marks it as having errors; then it stays read-only and an alert is raised.
+# /run/ts210/data-ready marks a successful mount, /run/ts210/data-rw a writable one.
+. /etc/ts210.conf
+RO_OPTS=ro,noload,nosuid,nodev,noexec
+# noatime: reads never write; noinit_itable: no background inode-table init keeping disks awake.
+RW_OPTS=rw,noatime,noinit_itable,errors=remount-ro,nosuid,nodev,noexec
+writable() { [ "${DISKS_RO:-1}" = 0 ]; }
+RO_ONLY=0   # set by data1 for a degraded mirror: mount_vol then never mounts read-write
+# ext4 recorded errors (needs e2fsck by a human): never mount it writable.
+fs_errors() { dumpe2fs -h "$1" 2>/dev/null | grep -q '^Filesystem state:.*with errors'; }
+# mount_vol DEV DIR NAME: rw when allowed and sane, else read-only. Prints rw or ro.
+mount_vol() {
+  if writable && [ $RO_ONLY = 0 ]; then
+    if fs_errors "$1"; then
+      logger -p daemon.err -t storage "$3: ext4 reports errors: mounted READ-ONLY, run e2fsck"
+      /usr/libexec/ts210-alert FsErrors "$1" >/dev/null 2>&1
+    elif mount -t ext4 -o $RW_OPTS "$1" "$2"; then
+      logger -t storage "mounted $1 ($3) on $2 read-write"; echo rw; return 0
+    else
+      logger -p daemon.err -t storage "$3: read-write mount of $1 failed: trying read-only"
+    fi
+  fi
+  if mount -t ext4 -o $RO_OPTS "$1" "$2"; then
+    logger -t storage "mounted $1 ($3) on $2 read-only"; echo ro; return 0
+  fi
+  return 1
+}
+
+storage() {
+  mkdir -p /mnt/data /run/ts210
+  # Wait until every expected disk has its partition 3 (the GPT scan comes after the disk node).
+  i=0; while [ $i -lt ${DISK_WAIT:-30} ]; do
+    n=$(ls -d /sys/class/block/sd[a-z]3 2>/dev/null | wc -l); [ "$n" -ge "${DISKS_EXPECTED:-2}" ] && break
+    sleep 1; i=$((i+1))
+  done
+  logger -t storage "partitions ready after ${i}s: $(cd /sys/class/block && ls -d sd[a-z]* 2>/dev/null | tr '\n' ' ')"
+  if ! writable; then
+    for d in /dev/sd[a-z] /dev/sd[a-z][0-9]*; do [ -b "$d" ] && hdparm -r1 "$d" >/dev/null 2>&1; done
+    logger -t storage "disks set read-only at block level"
+  else
+    # A read-only flag left by an aborted ts210-split (no reboot since) would block the switch.
+    for d in /dev/sd[a-z] /dev/sd[a-z][0-9]*; do [ -b "$d" ] && hdparm -r0 "$d" >/dev/null 2>&1; done
+  fi
+  for d in /dev/sd[a-z]; do
+    [ -b "$d" ] || continue
+    if hdparm -S "${SPINDOWN:-120}" "$d" > /tmp/hdparm.out 2>&1; then logger -t storage "$d: standby timer ${SPINDOWN:-120} set"
+    else logger -p daemon.warn -t storage "$d: hdparm -S failed: $(tr '\n' ' ' < /tmp/hdparm.out)"; fi
+  done
+  mdadm --assemble --scan --readonly --config=/etc/mdadm.conf >/dev/null 2>&1
+  data2
+  data1
+}
+
+# Second volume (after ts210-split): a bare partition 3, in no array, with the ext4 label "data2",
+# on an internal disk (its partition 1 carries the QTS system mirror superblock; a USB stick never does).
+# The label is written last by ts210-split, so a half-made or stale old copy is never mounted.
+data2() {
+  mkdir -p /mnt/data2
+  for p in /sys/class/block/sd[a-z]3; do
+    [ -e "$p" ] || continue
+    [ -z "$(ls "$p/holders" 2>/dev/null)" ] || continue
+    d=${p##*/}; d=${d%3}
+    # Internal disk: its partition 1 carries a QTS md superblock (read only, nothing assembled).
+    mdadm --examine /dev/${d}1 >/dev/null 2>&1 || continue
+    dev=/dev/${d}3
+    [ "$(e2label "$dev" 2>/dev/null)" = data2 ] || continue
+    if m=$(mount_vol "$dev" /mnt/data2 data2); then
+      [ "$m" = rw ] && : > /run/ts210/data2-rw
+      return
+    fi
+    logger -p daemon.err -t storage "failed to mount $dev (data2)"
+  done
+}
+
+# Main volume: the md array built on partition 3 (QTS data mirror, or one device after
+# ts210-split). Should two such arrays ever appear (a stale half assembled on its own),
+# take the one with the higher event count: the newer copy.
+data1() {
+  best= bestev=-1
+  for md in /sys/block/md*; do
+    [ -d "$md/md" ] || continue
+    for m in "$md"/md/dev-*; do
+      [ -e "$m" ] || continue
+      part=$(basename "$m"); part=${part#dev-}
+      [ "$(cat /sys/class/block/$part/partition 2>/dev/null)" = 3 ] || continue
+      dev=/dev/$(basename "$md")
+      ev=$(mdadm --detail "$dev" 2>/dev/null | sed -n 's/^ *Events : //p'); ev=${ev:-0}
+      [ -n "$best" ] && logger -p daemon.warn -t storage "two data arrays: $best (events $bestev) and $dev (events $ev)"
+      [ "$ev" -gt "$bestev" ] && { best=$dev; bestev=$ev; }
+      break
+    done
+  done
+  [ -n "$best" ] || { logger -p daemon.err -t storage "no data array found"; return; }
+  # A two-disk mirror with a disk missing (not spun up in time, dead, unplugged) is served
+  # read-only: writes on one half while the other is away would let the halves drift apart.
+  degraded=0
+  mdadm --detail "$best" 2>/dev/null | grep -E '^ *State :' | grep -q degraded && degraded=1
+  if [ $degraded = 1 ] && writable; then
+    logger -p daemon.err -t storage "$best is degraded: data served READ-ONLY until both disks are back"
+    /usr/libexec/ts210-alert DegradedArray "$best" >/dev/null 2>&1
+  fi
+  if writable && [ $degraded = 0 ] && ! fs_errors "$best"; then
+    mdadm --readwrite "$best" 2>/dev/null || logger -p daemon.err -t storage "$best: cannot switch to read-write"
+    # Without a bitmap an unclean stop means a full resync of the whole disk (hours).
+    if [ "$(cat /sys/block/${best#/dev/}/md/array_state 2>/dev/null)" != readonly ] && \
+       [ "$(mdadm --detail "$best" 2>/dev/null | sed -n 's/^ *Raid Devices : //p')" != 1 ] && \
+       ! mdadm --detail "$best" 2>/dev/null | grep -q 'Intent Bitmap'; then
+      if mdadm --grow --bitmap=internal "$best" >/tmp/bitmap.out 2>&1; then logger -t storage "$best: internal write-intent bitmap added"
+      else logger -p daemon.warn -t storage "$best: no bitmap: $(tr '\n' ' ' < /tmp/bitmap.out)"; fi
+    fi
+  fi
+  RO_ONLY=$degraded
+  m=$(mount_vol "$best" /mnt/data data) || m=
+  RO_ONLY=0
+  if [ -n "$m" ]; then
+    if [ "$m" = rw ]; then : > /run/ts210/data-rw
+    else mdadm --readonly "$best" 2>/dev/null || true; fi
+    /usr/libexec/ts210-shares
+    : > /run/ts210/data-ready
+  else
+    logger -p daemon.err -t storage "failed to mount $best"
+  fi
+}
+
+storage_done() { storage; : > /run/ts210/storage-done; }
+
+case "$1" in
+start) mkdir -p /run/ts210; storage_done > /dev/null 2>&1 & ;;
+stop)
+  rm -f /run/ts210/data-ready /run/ts210/shares-ready /run/ts210/storage-done /run/ts210/data-rw /run/ts210/data2-rw
+  # Writers first (busybox init runs this before killing respawned services): nfsd kernel threads
+  # and ksmbd hold the volume, and the NFS bind mounts must go before /mnt/data can.
+  [ -e /proc/fs/nfsd/threads ] && echo 0 > /proc/fs/nfsd/threads 2>/dev/null
+  ksmbd.control -s >/dev/null 2>&1
+  killall rsync 2>/dev/null
+  sync
+  for m in $(awk '$2 ~ "^/run/ts210/exports/" {print $2}' /proc/mounts); do umount "$m" 2>/dev/null; done
+  for m in /mnt/data /mnt/data2; do
+    grep -q " $m " /proc/mounts || continue
+    # Still busy (an SSH shell inside?): at least leave it clean and read-only.
+    umount "$m" 2>/dev/null || mount -o remount,ro "$m" 2>/dev/null || logger -p daemon.err -t storage "$m: cannot unmount or remount read-only"
+  done
+  mdadm --stop --scan >/dev/null 2>&1
+  ;;
+esac
+exit 0

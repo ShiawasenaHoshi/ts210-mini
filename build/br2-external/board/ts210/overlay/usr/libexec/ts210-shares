@@ -1,0 +1,97 @@
+#!/bin/sh
+# Build configs for SMB, NFS and rsync from SHARES in /etc/ts210.conf. Called once by
+# S30ts210-storage after /mnt/data is really mounted, so an empty mount point is never served.
+# Security: rsync and SMB guests are always read-only, and rsync serves only the guest shares. Writes only when the volume really is mounted
+# read-write (/run/ts210/data-rw, DISKS_RO=0) and the share is in SHARES_RW: over SMB for SMB users
+# (SMB_WRITE_USERS, empty = every SMB user), over NFS for hosts in WRITE_HOSTS. NFS only for
+# NFS_HOSTS, with subtree_check (handles must lie inside the exported folder). Every writer is
+# mapped to nobody (65534): NFS all_squash, SMB force user. Shares that are symlinks are refused.
+# Per user (SMB only): SMB_USER_SHARES limits a user to the listed shares (invalid users on the
+# rest), SMB_READONLY_USERS are left out of every write list.
+# Run again by ts210-config smb-user and apply (new users and SHARES changes work at once).
+. /etc/ts210.conf
+mkdir -p /run/ts210 /etc/ksmbd
+GUEST=no; [ "$SMB_GUEST" = 1 ] && GUEST=yes
+RW=0; [ -f /run/ts210/data-rw ] && RW=1
+WUSERS=${SMB_WRITE_USERS:-}
+[ -n "$WUSERS" ] || WUSERS=$(cut -d: -f1 /etc/ksmbd/ksmbdpwd.db 2>/dev/null | tr '\n' ' ')
+{
+  echo "[global]"
+  echo "  server string = TS-210"
+  echo "  netbios name = TS210"
+  echo "  workgroup = WORKGROUP"
+  echo "  guest account = nobody"
+  echo "  map to guest = bad user"
+  echo "  server min protocol = SMB2_10"
+  # Bound what one client may have in flight. Credits are what limit it: each 64 KB of a request
+  # costs one, and ksmbd's default of 8192 let one client queue hundreds of MB of write buffers; at full
+  # speed that ran this 256 MB box out of memory (OOM killer took ksmbd.mountd and others). 256
+  # credits cap it at 16 MB. I/O size stays at 4 MB, written out: clients mounted with 4 MB keep it
+  # across reconnects, and ksmbd keeps the last size it was given until reboot.
+  echo "  smb2 max read = 4M"
+  echo "  smb2 max write = 4M"
+  echo "  smb2 max trans = 4M"
+  echo "  smb2 max credits = 256"
+} > /etc/ksmbd/ksmbd.conf
+{
+  echo "pid file = /var/run/rsyncd.pid"
+  echo "use chroot = yes"
+  echo "uid = 65534"
+  echo "gid = 65534"
+  echo "read only = yes"
+  echo "hosts allow = $LAN_NETS"
+  echo "hosts deny = *"
+} > /run/ts210/rsyncd.conf
+# NFSv4 pseudo-root on its own tiny tmpfs: handles cannot reach the rest of /run.
+E=/run/ts210/exports
+: > /etc/exports
+if [ "$NFS" = 1 ]; then
+  mkdir -p $E
+  grep -q " $E " /proc/mounts || mount -t tmpfs -o size=64k,mode=0755,nosuid,nodev,noexec tmpfs $E
+fi
+[ "$NFS" = 1 ] && for h in $NFS_HOSTS; do echo "$E $h(ro,fsid=0,subtree_check,all_squash,crossmnt,insecure)" >> /etc/exports; done
+in_list() { for x in $2; do [ "$x" = "$1" ] && return 0; done; return 1; }
+# Shares a user is limited to (SMB_USER_SHARES "name=A,B"); fails if the user is not limited.
+user_shares() { for e in ${SMB_USER_SHARES:-}; do case $e in "$1="*) echo "${e#*=}" | tr , ' '; return 0 ;; esac; done; return 1; }
+ALLU=$(cut -d: -f1 /etc/ksmbd/ksmbdpwd.db 2>/dev/null | tr '\n' ' ')
+id=1
+for s in $SHARES; do
+  # "data2" in SHARES = the whole second volume (after ts210-split), writable on its own flag.
+  case $s in
+  data2) p=/mnt/data2; RW=0; [ -f /run/ts210/data2-rw ] && RW=1
+    grep -q " /mnt/data2 " /proc/mounts || { logger -t shares "skip data2: not mounted"; continue; } ;;
+  # Any other name: a folder on the first volume, else a folder on the second one (Movies2 next
+  # to Movies). The first volume wins if both have it.
+  *) p=/mnt/data/$s; RW=0; [ -f /run/ts210/data-rw ] && RW=1
+    if [ ! -e "$p" ] && [ ! -L "$p" ] && grep -q " /mnt/data2 " /proc/mounts && { [ -d "/mnt/data2/$s" ] || [ -L "/mnt/data2/$s" ]; }; then
+      p=/mnt/data2/$s; RW=0; [ -f /run/ts210/data2-rw ] && RW=1
+    fi ;;
+  esac
+  if [ -L "$p" ] || [ ! -d "$p" ]; then logger -t shares "skip $s: missing or a symlink"; continue; fi
+  g=$GUEST
+  # SMB_GUEST_SHARES: guests only there; the rest need an SMB user (ts210-config smb-user add).
+  [ "$g" = yes ] && [ -n "${SMB_GUEST_SHARES:-}" ] && ! in_list "$s" "$SMB_GUEST_SHARES" && g=no
+  printf '[%s]\n  path = %s\n  read only = yes\n  guest ok = %s\n  browseable = yes\n  force user = nobody\n  create mask = 0666\n  force create mode = 0666\n  directory mask = 0777\n  force directory mode = 0777\n' "$s" "$p" "$g" >> /etc/ksmbd/ksmbd.conf
+  # Users limited to other shares are shut out here (invalid users also beats guest access).
+  inv=""
+  for u in $ALLU; do l=$(user_shares "$u") && ! in_list "$s" "$l" && inv="$inv $u"; done
+  [ -n "$inv" ] && printf '  invalid users =%s\n' "$inv" >> /etc/ksmbd/ksmbd.conf
+  if [ $RW = 1 ] && in_list "$s" "$SHARES_RW"; then
+    w=""
+    for u in $WUSERS; do in_list "$u" "$inv" || in_list "$u" "${SMB_READONLY_USERS:-}" || w="$w $u"; done
+    if [ -n "$w" ]; then printf '  write list =%s\n' "$w" >> /etc/ksmbd/ksmbd.conf
+    else logger -t shares "$s: writable, but no SMB user may write it (ts210-config smb-user add NAME, SMB_READONLY_USERS): read-only over SMB"; fi
+  fi
+  # rsync has no passwords: it serves only what guests may read anyway.
+  [ "$g" = yes ] && printf '[%s]\n  path = %s\n' "$s" "$p" >> /run/ts210/rsyncd.conf
+  [ "$NFS" = 1 ] || { id=$((id+1)); continue; }
+  mkdir -p "$E/$s"
+  grep -q " $E/$s " /proc/mounts || mount --bind "$p" "$E/$s"
+  for h in $NFS_HOSTS; do
+    mode=ro
+    if [ $RW = 1 ] && in_list "$s" "$SHARES_RW" && in_list "$h" "$WRITE_HOSTS"; then mode=rw; fi
+    echo "$E/$s $h($mode,fsid=$id,subtree_check,all_squash,insecure)" >> /etc/exports
+  done
+  id=$((id+1))
+done
+: > /run/ts210/shares-ready

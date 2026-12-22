@@ -1,0 +1,321 @@
+#!/bin/sh
+# Turn the QTS data mirror (sdX3 + sdY3; QTS calls it md0, our system md12x) into two volumes:
+#   KEEP disk: the array stays, shrunk to a clean one-device RAID1; data untouched, still /mnt/data.
+#   WIPE disk: its partition 3 leaves the mirror and gets a new empty ext4 labelled "data2"
+#              (mounted on /mnt/data2 by S30ts210-storage).
+# Partitions 1 and 4 (QTS system arrays) are not touched. The QTS swap mirror on partition 2 is
+# used as swap while e2fsck runs (mkswap only if it has no swap signature; QTS recreates it anyway).
+#
+#   ts210-split --keep sda --wipe sdb            show the plan and the checks, change nothing
+#   ts210-split --keep sda --wipe sdb --yes      do it
+#
+# Runs only in read-only mode (DISKS_RO=1, mounted ro): then every boot in between, after a power
+# cut at any step, mounts read-only as rehearsed, and no SMB client writes meanwhile.
+#
+# Before the first destructive step the KEEP disk must be proven: both halves in sync, no pending
+# or uncorrectable sectors, a passed SMART extended self-test (smartctl -t long), and md's own
+# block-by-block comparison of the two halves finds 0 mismatches (hours; nothing is written).
+# Otherwise a latent bad sector or silent difference on KEEP would be lost with the other copy.
+# The file system check never repairs anything serious: e2fsck -n first; only routine counters
+# left by an unclean shutdown are fixed. Real damage stops the tool with nothing erased.
+#
+# Resumable: every step first looks at the disks and skips what is already done, so after a
+# power cut just boot and run the same command again (after step 1 or 2 with --resume: that
+# compares the two halves' event counters and is a human's decision). Until step 3 the WIPE disk
+# still holds the full old copy with its md superblock (the fallback); the "data2" label is
+# written last, so a half-made volume is never mounted.
+# Any failure puts everything back to read-only and restarts the file services.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# A non-login "ssh ts210 ts210-split ..." inherits dropbear's OOM shield (-1000): under memory
+# pressure the kernel would then kill the watchdog or ts210d instead of e2fsck. Be a normal process.
+echo 0 > /proc/self/oom_score_adj 2>/dev/null || true
+KEEP= WIPE= YES=0 SKIP_SELFTEST=0 RESUME=0 SKIP_CHECK=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --keep) KEEP=$2; shift 2 ;;
+  --wipe) WIPE=$2; shift 2 ;;
+  --yes) YES=1; shift ;;
+  --resume) RESUME=1; shift ;;
+  --skip-mirror-check) SKIP_CHECK=1; shift ;;
+  # For disks without a SMART self-test log (QEMU). Never for the real NAS.
+  --skip-selftest-check) SKIP_SELFTEST=1; shift ;;
+  *) echo "usage: ts210-split --keep sdX --wipe sdY [--yes] [--resume] [--skip-mirror-check]" >&2; exit 2 ;;
+  esac
+done
+log() { echo "ts210-split: $*"; logger -t ts210-split "$*" 2>/dev/null || true; }
+die() { log "ERROR: $*"; exit 1; }
+# Test hook (QEMU rehearsal only; harmless if unset): freeze right after the named step, so the
+# test can cut the power there.
+crash_point() {
+  [ "${TS210_SPLIT_CRASH_AFTER:-}" = "$1" ] || return 0
+  log "test hook: power cut after step $1"
+  while :; do sleep 1; done
+}
+
+case "$KEEP" in sd[a-z]) ;; *) die "--keep must be a disk like sda" ;; esac
+case "$WIPE" in sd[a-z]) ;; *) die "--wipe must be a disk like sdb" ;; esac
+[ "$KEEP" != "$WIPE" ] || die "--keep and --wipe are the same disk"
+K3=/dev/${KEEP}3 W3=/dev/${WIPE}3
+[ -b "$K3" ] && [ -b "$W3" ] || die "no $K3 or $W3"
+# Arrays are found by their members, not by name (md0 under QTS, md127.. here).
+holder() { for h in /sys/class/block/$1/holders/md*; do [ -e "$h" ] && echo /dev/${h##*/} && return 0; done; return 0; }
+MD=$(holder ${KEEP}3)
+[ -n "$MD" ] || die "$K3 is in no array (no data mirror on this NAS?)"
+# WIPE must be the other half of THIS NAS: both disks carry the QTS system mirror on partition 1.
+# Same NAS: both partitions 1 belong to the same QTS system mirror (array UUID from the md
+# superblock; read only, that array is never assembled).
+uuid1() { mdadm --examine "/dev/${1}1" 2>/dev/null | sed -n 's/^ *Array UUID : //p'; }
+SYS=$(uuid1 $KEEP)
+[ -n "$SYS" ] && [ "$SYS" = "$(uuid1 $WIPE)" ] || die "$WIPE is not the second disk of this NAS (its partition 1 is not in the same QTS system array as $KEEP's)"
+
+detail() { mdadm --detail $MD 2>/dev/null; }
+active() { detail | grep "active sync" | grep -q " $1\$"; }          # in sync, usable
+member() { detail | grep -E "active sync|spare|faulty|rebuilding" | grep -q " $1\$"; }
+ndev()   { detail | sed -n 's/^ *Raid Devices : //p'; }
+events() { mdadm --examine "$1" 2>/dev/null | sed -n 's/^ *Events : //p'; }
+label()  { e2label "$1" 2>/dev/null || true; }
+md_sb()  { mdadm --examine "$1" >/dev/null 2>&1; }
+# Test-only knobs (QEMU has no real SMART): a fake smartctl and skipping the self-test check.
+# Both are refused on the QNAP board itself.
+SMARTCTL=${TS210_SMARTCTL:-smartctl}
+if grep -q qnap /proc/device-tree/compatible 2>/dev/null; then
+  [ "$SMARTCTL" = smartctl ] || { echo "ts210-split: TS210_SMARTCTL is for tests only" >&2; exit 2; }
+  [ "$SKIP_SELFTEST" = 0 ] || { echo "ts210-split: --skip-selftest-check is for QEMU tests only" >&2; exit 2; }
+fi
+ident()  { $SMARTCTL -i "/dev/$1" 2>/dev/null | sed -n 's/^\(Device Model\|Serial Number\|User Capacity\): *//p' | tr '\n' ' '; }
+attr()   { $SMARTCTL -A "/dev/$1" 2>/dev/null | awk -v n="$2" '$2 == n {print $10; exit}'; }
+
+[ -f /run/ts210/storage-done ] || die "storage still starting; try again in a minute"
+[ "$(label "$W3")" = data2 ] && ! member "$W3" && [ "$(ndev)" = 1 ] && active "$K3" && { log "already done: $MD on $K3, data2 on $W3"; exit 0; }
+. /etc/ts210.conf
+[ "${DISKS_RO:-1}" = 1 ] && [ ! -f /run/ts210/data-rw ] || die "writes are on (DISKS_RO=0). First: ts210-config set DISKS_RO=1; ts210-config save; reboot. Then run this again (every boot during the split must mount read-only)"
+
+# --- KEEP must be the good, current copy ---
+active "$K3" || die "$K3 is not an in-sync member of $MD (faulty or missing): refusing, it may be the bad half"
+if member "$W3"; then
+  # First run: the mirror must be whole and in sync, so we know exactly what we are dropping.
+  active "$W3" || die "$W3 is in $MD but not in sync: refusing"
+  # "resyncing (PENDING)" after a power cut mid-write is fine: both halves are whole, they differ
+  # only in blocks that were in flight, which the ext4 journal covers; step 1 drops one half anyway.
+  detail | grep -E "^ *State :" | grep -qE "degraded|recovering" && die "$MD is degraded or rebuilding a member: refusing"
+elif md_sb "$W3"; then
+  # Resumed after step 1: KEEP must not be older than the half we are about to erase. A mirror can
+  # also fall apart by itself (one disk missing at a boot): then the halves may hold different
+  # writes, so going on is a human's decision (--resume), with both counters in front of them.
+  ek=$(events $K3) ew=$(events $W3)
+  ut() { mdadm --examine "$1" 2>/dev/null | sed -n 's/^ *Update Time : //p'; }
+  log "$K3: events ${ek:-?}, updated $(ut $K3); $W3 (not in $MD): events ${ew:-?}, updated $(ut $W3)"
+  [ -n "$ek" ] && [ -n "$ew" ] && [ "$ek" -ge "$ew" ] || die "$K3 (events ${ek:-?}) is older than $W3 (events ${ew:-?}): refusing"
+  [ "$RESUME" = 1 ] || die "$W3 is already out of $MD (an earlier run stopped after step 1 or 2?). If so, run again with --resume; if not, find out why first"
+fi
+for a in Current_Pending_Sector Offline_Uncorrectable Reallocated_Sector_Ct; do
+  v=$(attr $KEEP $a)
+  # An unreadable SMART table must not count as "no bad sectors" (QEMU disks have none: skip mode).
+  [ -n "$v" ] || [ "$SKIP_SELFTEST" = 1 ] || die "$KEEP: SMART attribute $a not readable (smartctl -A): refusing"
+  [ -z "$v" ] || [ "$v" = 0 ] || die "$KEEP: $a = $v: a latent bad sector would lose data; fix or swap disks first"
+done
+if [ "$SKIP_SELFTEST" = 1 ]; then
+  log "WARNING: SMART self-test check skipped (--skip-selftest-check)"
+else
+  $SMARTCTL -H /dev/$KEEP 2>/dev/null | grep -q 'PASSED' || die "$KEEP: SMART overall health is not PASSED (smartctl -H)"
+  $SMARTCTL -c /dev/$KEEP 2>/dev/null | grep -qi 'in progress' && die "$KEEP: a SMART self-test is still running; wait for it (smartctl -l selftest /dev/$KEEP)"
+  t1=$($SMARTCTL -l selftest /dev/$KEEP 2>/dev/null | grep -m1 -E '^# *1 ') || true
+  echo "$t1" | grep -q 'Extended offline.*Completed without error' \
+    || die "$KEEP: no passed SMART extended self-test as the latest test. Run: smartctl -t long /dev/$KEEP (hours), then check: smartctl -l selftest /dev/$KEEP"
+  # Fresh: done within the last 72 power-on hours (LifeTime column vs Power_On_Hours now).
+  # "# 1  Extended offline  Completed without error  00%  13728  -": LifeTime follows "Remaining".
+  life=$(echo "$t1" | awk '{ for (i = 1; i < NF; i++) if ($i ~ /^[0-9]+%$/) { print $(i + 1); exit } }')
+  case "$life" in ""|*[!0-9]*) life= ;; esac
+  poh=$(attr $KEEP Power_On_Hours)
+  [ -n "$life" ] && [ -n "$poh" ] && [ $((poh - life)) -le 72 ] \
+    || die "$KEEP: the last extended self-test is old (at ${life:-?} h, disk now ${poh:-?} h): run a fresh one: smartctl -t long /dev/$KEEP"
+fi
+
+log "KEEP $KEEP: $(ident "$KEEP")"
+log "WIPE $WIPE: $(ident "$WIPE")"
+log "now: $MD members: $(detail | awk '/active sync|faulty|spare/{print $NF}' | tr '\n' ' ')raid-devices=$(ndev)"
+log "plan: stop file services, take $W3 out of $MD, e2fsck -f $MD (now only on $K3), erase the md"
+log "      superblock on $W3, $MD -> 1 device, new empty ext4 'data2' on $W3, start services again"
+log "      DATA ON $W3 WILL BE GONE; the only copy left is on $KEEP"
+[ "$YES" = 1 ] || { log "dry run: nothing changed (add --yes)"; exit 0; }
+
+# --- on any exit after this point: swap off, back to read-only, file services back ---
+SWAP= SW= STOPPED=0
+restore() {
+  rc=$?
+  [ -z "$SWAP" ] || swapoff $SWAP 2>/dev/null || true
+  [ -z "$SW" ] || mdadm --readonly $SW 2>/dev/null || true
+  [ "$STOPPED" = 1 ] || exit $rc
+  [ $rc -eq 0 ] || log "failed (exit $rc): putting the disks back to read-only and restarting file services"
+  if grep -q " /mnt/data " /proc/mounts; then
+    # Never got to unmount: the old mount is still good, just serve it again.
+    for d in $KEEP $WIPE ${KEEP}2 ${WIPE}2 ${KEEP}3 ${WIPE}3; do hdparm -r1 /dev/$d >/dev/null 2>&1 || true; done
+    /usr/libexec/ts210-shares >/dev/null 2>&1 || true; : > /run/ts210/data-ready
+  else
+    /etc/init.d/S30ts210-storage stop >/dev/null 2>&1 || true
+    /etc/init.d/S30ts210-storage start
+    i=0; while [ ! -f /run/ts210/storage-done ] && [ $i -lt 300 ]; do sleep 1; i=$((i+1)); done
+  fi
+  exit $rc
+}
+trap restore EXIT
+
+# --- stop everything that uses /mnt/data; init respawns the daemons, they wait for data-ready ---
+STOPPED=1
+rm -f /run/ts210/data-ready /run/ts210/shares-ready
+killall rsync ksmbd.mountd rpc.mountd 2>/dev/null || true
+ksmbd.control -s >/dev/null 2>&1 || true
+rpc.nfsd 0 >/dev/null 2>&1 || true
+exportfs -ua >/dev/null 2>&1 || true
+sleep 2
+# No lazy unmounts: a hidden busy mount would make e2fsck fail only after step 1.
+for m in $(awk '$2 ~ "^/run/ts210/exports/" {print $2}' /proc/mounts); do umount "$m" || die "$m busy"; done
+umount /run/ts210/exports 2>/dev/null || true
+for m in /mnt/data2 /mnt/data; do
+  if grep -q " $m " /proc/mounts; then umount "$m" || die "$m is busy (an SSH shell inside it? an NFS client?): nothing changed"; fi
+done
+grep -q "^$MD " /proc/mounts && die "$MD still mounted somewhere"
+log "file services stopped, volumes unmounted"
+
+# --- writes allowed only on what this tool changes; restore() / S30 put read-only back ---
+for d in $KEEP $WIPE ${KEEP}2 ${WIPE}2 ${KEEP}3 ${WIPE}3; do hdparm -r0 /dev/$d >/dev/null; done
+mdadm --readwrite $MD 2>/dev/null || true
+
+# --- swap for e2fsck on a 3 TB volume with 256 MB RAM: the QTS swap mirror (sdX2) ---
+SW=$(holder ${KEEP}2)
+if [ -n "$SW" ] && [ "$SW" != "$MD" ]; then
+  mdadm --readwrite $SW 2>/dev/null || true
+  # Already on (a rerun after an interrupted split): never mkswap a swap area in use.
+  if grep -q "^$SW " /proc/swaps || swapon $SW 2>/dev/null || { mkswap $SW >/dev/null && swapon $SW; }; then SWAP=$SW; log "swap on $SW (QTS swap mirror)"; fi
+fi
+[ -n "$SWAP" ] || die "no swap on the QTS swap mirror (${KEEP}2): e2fsck of a 3 TB volume with 256 MB RAM needs it"
+
+# --- 0. compare the two halves block by block (md "check": reads both, writes nothing). A pending
+#        resync (power cut mid-write) runs first: it makes WIPE equal to KEEP. ---
+if member "$W3"; then
+  A=/sys/block/${MD#/dev/}/md
+  n=0; while [ "$(cat $A/sync_action)" != idle ]; do
+    [ $((n % 60)) -eq 0 ] && log "step 0: waiting for md $(cat $A/sync_action) ($(cat $A/sync_completed))"
+    sleep 10; n=$((n+1))
+  done
+  if [ "$SKIP_CHECK" = 1 ]; then
+    # On the TS-210 the check is CPU-bound (~28 MB/s, ~28 h for 3 TB). The owner may skip it:
+    # KEEP had a clean SMART extended self-test and gets a full e2fsck in step 2.
+    log "WARNING: step 0: mirror check skipped (--skip-mirror-check)"
+  else
+  log "step 0: mirror check: comparing $K3 and $W3 block by block (hours on 3 TB; nothing is written)"
+  echo check > $A/sync_action
+  sleep 2; n=0
+  while [ "$(cat $A/sync_action)" = check ]; do
+    [ $((n % 60)) -eq 0 ] && log "step 0: mirror check $(cat $A/sync_completed)"
+    sleep 10; n=$((n+1))
+  done
+  [ "$(cat $A/last_sync_action)" = check ] || die "mirror check did not run (last: $(cat $A/last_sync_action))"
+  mm=$(cat $A/mismatch_cnt)
+  [ "$mm" = 0 ] || die "mirror check: $mm sectors differ between $K3 and $W3: refusing; which half is right is not known. Nothing changed"
+  log "step 0: mirror check: 0 mismatches"
+  fi
+fi
+
+# --- 1. take the WIPE half out. First, so that a mirror left dirty by a power cut (resync
+#        pending; nothing resyncs here, arrays are read-only) needs no resync: md then reads
+#        only KEEP, and the check below sees exactly what stays. WIPE keeps its old full copy
+#        and its md superblock until step 3: the fallback if the check finds real damage. ---
+if member "$W3"; then
+  log "step 1: $W3 out of $MD"
+  mdadm $MD --fail $W3 >/dev/null
+  i=0; until mdadm $MD --remove $W3 >/dev/null 2>&1; do
+    i=$((i+1)); [ $i -lt 10 ] || die "cannot remove $W3 from $MD"; sleep 1
+  done
+  crash_point 1
+fi
+# --- 2. check the file system (again after a power cut: until step 3 we cannot know it ran) ---
+if md_sb "$W3"; then
+  log "step 2: e2fsck -f $MD (long on 3 TB)"
+  L=/tmp/ts210-split-e2fsck.log
+  # Journal replay first (the volume was mounted ro,noload after an unclean QTS session): that
+  # is the normal ext4 recovery, not a repair.
+  rc=0; e2fsck -E journal_only -p $MD > $L 2>&1 || rc=$?
+  [ $rc -le 1 ] || die "journal replay on $MD failed (exit $rc): needs a human. Nothing erased; $W3 still holds the old copy"
+  # Then a check that changes NOTHING (-n). A repair of real damage must never happen here: a
+  # reset after it would leave a clean-looking volume and a rerun would erase the copy from before.
+  # After an unclean shutdown the check always finds routine counters: only those may be fixed.
+  rc=0; e2fsck -f -n $MD >> $L 2>&1 || rc=$?
+  logger -t e2fsck < $L || true
+  routine='(^Pass [1-5]|^Fix\? no$|[Ff]ree (blocks|inodes) count wrong|[Dd]irectories count wrong|[Pp]adding at end of inode bitmap|files \(.*non-contiguous|WARNING: Filesystem still has errors|recovering journal|: clean,|^e2fsck [0-9]|^\*+$|^$)'
+  serious=$(grep -vE "$routine" $L | head -5 || true)
+  if [ $rc -ne 0 ] && [ -n "$serious" ]; then
+    log "e2fsck -n found: $serious"
+    die "e2fsck found real errors on $MD (exit $rc). Nothing repaired, nothing erased: $W3 still holds the old copy. Needs a human: read $L (also in /var/log/messages). Running this again stops here again. Do NOT 'mdadm --add' $W3 back (that overwrites it from $K3); it can be assembled on its own read-only with: mdadm -A --run --readonly /dev/md100 $W3"
+  fi
+  if [ $rc -eq 4 ]; then
+    log "step 2: only routine counters after the unclean shutdown: fixing them (e2fsck -p)"
+    rc=0; e2fsck -f -p $MD >> $L 2>&1 || rc=$?
+    [ $rc -le 1 ] || die "e2fsck -p exit $rc on $MD: needs a human (log: $L). Nothing erased"
+    rc=0; e2fsck -f -n $MD >> $L 2>&1 || rc=$?
+  fi
+  [ $rc -eq 0 ] || die "e2fsck -n exit $rc on $MD: needs a human (log: $L). Nothing erased: $W3 still holds the old copy"
+  log "step 2: file system clean"
+  crash_point 2
+fi
+# --- 3. forget the old mirror on WIPE at once: after a power cut there is then only one
+#        candidate for the array (a stale half with the same UUID could otherwise win) ---
+for h in /sys/class/block/${WIPE}3/holders/md*; do
+  [ -e "$h" ] || continue; a=/dev/${h##*/}; [ "$a" = $MD ] && die "$W3 is back in $MD"
+  log "stopping $a (stale copy of the old mirror on $W3)"; mdadm --stop "$a" >/dev/null
+done
+if md_sb "$W3"; then
+  log "step 3: erase the md superblock on $W3"
+  mdadm --zero-superblock $W3
+  crash_point 3
+fi
+# --- 4. a clean one-device mirror, so nothing ever reports it as degraded ---
+if [ "$(ndev)" != 1 ]; then
+  # A write-intent bitmap is of no use on one device, and growing with it was never rehearsed.
+  if detail | grep -q 'Intent Bitmap'; then
+    log "step 4: removing the write-intent bitmap of $MD"
+    mdadm --grow $MD --bitmap=none >/dev/null
+  fi
+  log "step 4: $MD -> 1 device"
+  mdadm --grow $MD --raid-devices=1 --force >/dev/null
+  crash_point 4
+fi
+[ "$(ndev)" = 1 ] && active "$K3" && ! member "$W3" || die "$MD not in the expected state"
+# --- 5. new file system; the label goes last and marks it complete ---
+if [ "$(label "$W3")" != data2 ]; then
+  # Never format another, used file system (say a data2 that lost its label, run again months
+  # later). The old mirror copy has the same file system UUID as $MD: that one is meant to go.
+  fsv() { dumpe2fs -h "$1" 2>/dev/null | sed -n "s/^$2: *//p"; }
+  uw=$(fsv $W3 'Filesystem UUID')
+  if [ -n "$uw" ] && [ "$uw" != "$(fsv $MD 'Filesystem UUID')" ]; then
+    # Empty = nothing but lost+found at the top (our own mke2fs cut short before the label).
+    T=/tmp/ts210-split-w3; mkdir -p $T; empty=0
+    if mount -t ext4 -o ro,noload "$W3" $T 2>/dev/null; then
+      case "$(ls -A $T)" in ""|lost+found) empty=1 ;; esac
+      umount $T
+    else
+      # Cannot be mounted (mke2fs cut in the middle): only a nearly blank one may go.
+      [ $(( $(fsv $W3 'Inode count') - $(fsv $W3 'Free inodes') )) -le 12 ] && empty=1
+    fi
+    [ $empty = 1 ] || die "$W3 holds another file system ($uw) with files on it: not formatting it. If it really is to be erased: dd if=/dev/zero of=$W3 bs=1M count=16, then run again"
+  fi
+  log "step 5: new ext4 on $W3 (inode tables written now: no background writes after mount)"
+  # Its top folder belongs to nobody: SMB and NFS writers are mapped to nobody.
+  mke2fs -F -q -t ext4 -m 0 -i 1048576 -E lazy_itable_init=0,lazy_journal_init=0,root_owner=65534:65534 $W3
+  crash_point 5
+  e2fsck -f -n $W3 >/dev/null || die "fresh file system on $W3 does not check clean"
+  e2label $W3 data2
+  log "step 5: data2 ready on $W3"
+fi
+log "done: $MD = $K3 only (/mnt/data), data2 = $W3 (/mnt/data2); remounting"
+trap - EXIT
+[ -z "$SWAP" ] || swapoff $SWAP 2>/dev/null || true
+[ -z "$SW" ] || mdadm --readonly $SW 2>/dev/null || true
+/etc/init.d/S30ts210-storage stop >/dev/null 2>&1 || true
+/etc/init.d/S30ts210-storage start
+# Storage mounts in the background; report only once it has really finished.
+i=0; while [ ! -f /run/ts210/storage-done ] && [ $i -lt 300 ]; do sleep 1; i=$((i+1)); done
+for m in /mnt/data /mnt/data2; do
+  grep -q " $m " /proc/mounts && log "mounted: $m" || die "not mounted after split: $m (see /var/log/messages)"
+done

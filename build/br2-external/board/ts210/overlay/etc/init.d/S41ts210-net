@@ -1,0 +1,61 @@
+#!/bin/sh
+# eth0 with the unit's real MAC (needed for Wake-on-LAN): an address from DHCP (IP=dhcp) or a static
+# one, plus the fixed FALLBACK_IP that is always there, so a cable straight to a laptop always works.
+. /etc/ts210.conf
+PIDF=/run/udhcpc.eth0.pid
+case "$1" in
+start)
+  [ -n "$HOSTNAME" ] && hostname "$HOSTNAME"
+  [ -n "$MAC" ] || MAC=$(/usr/libexec/ts210-mac) \
+    || logger -p daemon.warn -t net "factory MAC not found in NAS Config: set MAC with ts210-config"
+  if [ -n "$MAC" ]; then
+    ip link set eth0 address "$MAC" 2>/tmp/mac.err
+    grep -qi "^$MAC\$" /sys/class/net/eth0/address \
+      || logger -p daemon.err -t net "MAC not set to $MAC ($(cat /tmp/mac.err)): Wake-on-LAN will not match"
+  fi
+  # Off by default (0), see NIC_RX_RING in ts210.conf. Only while eth0 is still down.
+  if [ -n "$NIC_RX_RING" ] && [ "$NIC_RX_RING" -gt 0 ]; then
+    ethtool -G eth0 rx "$NIC_RX_RING" 2>/tmp/ring.err \
+      || logger -p daemon.warn -t net "receive ring not set to $NIC_RX_RING: $(cat /tmp/ring.err)"
+  fi
+  ip link set eth0 up
+  echo 1 > /proc/sys/net/ipv4/conf/eth0/promote_secondaries 2>/dev/null
+  # Duplicate address check: skip the fallback only when another device really answers for it
+  # (an arping error must not cost the direct-cable access).
+  taken=""
+  [ -n "$FALLBACK_IP" ] && arping -D -c 2 -w 3 -I eth0 "${FALLBACK_IP%/*}" 2>&1 | grep -qi "reply from" && taken=1
+  if [ -n "$FALLBACK_IP" ] && [ -z "$taken" ]; then
+    ip addr add "$FALLBACK_IP" dev eth0
+    # U-Boot used another MAC for TFTP: tell the peer our real one at once, or its ARP cache points elsewhere.
+    arping -U -c 3 -I eth0 "${FALLBACK_IP%/*}" >/dev/null 2>&1 &
+  elif [ -n "$FALLBACK_IP" ]; then
+    logger -p daemon.warn -t net "fallback ${FALLBACK_IP%/*} is taken by another device in this LAN: not used"
+  fi
+  case "$IP" in
+  ""|dhcp)
+    # Waits up to ~10 s for a lease, then goes on in the background and keeps trying; the hook
+    # (/usr/libexec/ts210-dhcp) only ever touches the DHCP address, never FALLBACK_IP.
+    udhcpc -i eth0 -s /usr/libexec/ts210-dhcp -p $PIDF -x hostname:"$(hostname)" -b -t 3 -T 3 -A 60 >/dev/null 2>&1
+    ;;
+  *)
+    ip addr add "$IP" dev eth0
+    [ -n "$GATEWAY" ] && ip route add default via "$GATEWAY"
+    arping -U -c 3 -I eth0 "${IP%/*}" >/dev/null 2>&1 &
+    logger -t net "static address $IP${GATEWAY:+ via $GATEWAY}"
+    ;;
+  esac
+  # Check the result, not the exit code (2026-12-20: "Wake-on: d", the driver supports no WoL).
+  ethtool -s eth0 wol g 2>/tmp/wol.err
+  if ethtool eth0 2>/dev/null | grep -q "^[[:space:]]*Wake-on: .*g"; then logger -t net "Wake-on-LAN (magic packet) enabled on eth0"
+  else logger -p daemon.warn -t net "Wake-on-LAN NOT available on eth0 ($(ethtool eth0 2>/dev/null | grep -i "wake-on" | tr -s ' \t' ' ' | tr '\n' ';') $(cat /tmp/wol.err 2>/dev/null))"; fi
+  ;;
+stop)
+  [ -f $PIDF ] && kill "$(cat $PIDF)" 2>/dev/null
+  rm -f $PIDF /run/ts210-dhcp
+  ip addr flush dev eth0
+  ;;
+restart)
+  "$0" stop; "$0" start
+  killall zcip 2>/dev/null      # respawned by init: takes its link-local address again
+  ;;
+esac

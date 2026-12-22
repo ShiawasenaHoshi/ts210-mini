@@ -1,0 +1,43 @@
+#!/bin/sh
+# Light state log for catching stalls (an SMB client that saw no answer for 30 s, say):
+# every STEP seconds one line with memory, write cache, per-disk I/O and NIC drops goes to
+# /run/ts210/statlog (RAM; the previous hour is kept in statlog.1). A disk with requests in
+# flight and none completed for 10 s or more is also reported to syslog.
+# Usage: ts210-statlog [STEP]
+STEP=${1:-5}
+OUT=/run/ts210/statlog
+KEEP=$((3600 / STEP))
+mkdir -p /run/ts210
+n=0; [ -f $OUT ] && n=$(wc -l < $OUT)
+
+nic() { ethtool -S eth0 2>/dev/null | awk '$1 == "rx_discard:" {d = $2} $1 == "rx_overrun:" {o = $2} END {print d + 0, o + 0}'; }
+set -- $(nic); pdisc=$1; pover=$2
+
+while :; do
+  line=$(date +%H:%M:%S)
+  line="$line $(awk '/^(MemFree|Cached|Dirty|Writeback):/ {printf "%s=%dM ", tolower(substr($1, 1, length($1) - 1)), $2 / 1024}' /proc/meminfo)"
+  line="$line load=$(cut -d' ' -f1 /proc/loadavg)"
+  for d in $(cd /sys/block && ls -d sd? 2>/dev/null); do
+    # diskstats: $4 reads done, $8 writes done, $12 in flight
+    set -- $(awk -v d="$d" '$3 == d {print $4 + $8, $12}' /proc/diskstats)
+    done_now=${1:-0}; inflight=${2:-0}
+    eval "prev=\${done_$d:-$done_now}; stuck=\${stuck_$d:-0}"
+    if [ "$inflight" -gt 0 ] && [ "$done_now" = "$prev" ]; then
+      stuck=$((stuck + STEP))
+      [ "$stuck" -ge 10 ] && [ $((stuck - STEP)) -lt 10 ] && \
+        logger -p daemon.warn -t statlog "$d: $inflight requests in flight, none completed for ${stuck} s"
+    else
+      [ "$stuck" -ge 10 ] && logger -p daemon.notice -t statlog "$d: I/O moving again after ${stuck} s"
+      stuck=0
+    fi
+    eval "done_$d=$done_now; stuck_$d=$stuck"
+    line="$line $d=$((done_now - prev))io/$inflight"
+  done
+  set -- $(nic)
+  line="$line rx_discard=+$(($1 - pdisc)) rx_overrun=+$(($2 - pover))"
+  pdisc=$1; pover=$2
+  echo "$line" >> $OUT
+  n=$((n + 1))
+  [ "$n" -ge "$KEEP" ] && { mv -f $OUT $OUT.1; n=0; }
+  sleep "$STEP"
+done

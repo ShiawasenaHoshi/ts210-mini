@@ -1,0 +1,5 @@
+#!/bin/sh
+# Test double: the first write to the Kernel partition fails, everything else is the real flashcp.
+k=/dev/$(awk -F: '/"Kernel"/{print $1}' /proc/mtd)
+if [ "$2" = "$k" ] && [ ! -e /tmp/fb/failed ]; then : > /tmp/fb/failed; echo "fake-flashcp: injected failure" >&2; exit 1; fi
+exec /usr/sbin/flashcp "$@"

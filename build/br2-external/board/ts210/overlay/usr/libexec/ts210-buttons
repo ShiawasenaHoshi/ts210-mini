@@ -1,0 +1,40 @@
+#!/bin/sh
+# Front and back buttons while the system runs (gpio-keys, /dev/input/event0):
+#   USB Copy held >= 5 s  -> key pairing mode for 10 minutes (ts210-pair): a new SSH key can be
+#                            added from any computer, e.g. when the one with the key is lost.
+#   Reset    held >= 10 s -> erase the saved settings (ts210-config reset) and reboot: defaults.
+# (Reset held while powering on is different: U-Boot flash recovery, see docs/install.md.)
+# Acts on release; the hold time is measured in whole seconds.
+DEV=${1:-/dev/input/event0}
+KEY_COPY=133 KEY_RESTART=408
+cmd() { [ -p /run/ts210d.cmd ] && timeout 3 sh -c "printf '%s\n' '$1' > /run/ts210d.cmd" 2>/dev/null; }
+exec 3< "$DEV" || exit 1
+while :; do
+  # struct input_event on 32-bit ARM: timeval (2 x 4 bytes), type, code (u16), value (s32) = 16 bytes.
+  ev=$(dd bs=16 count=1 <&3 2>/dev/null | od -An -v -tu2) || exit 1
+  [ -n "$ev" ] || exit 1
+  set -- $ev
+  [ $# -ge 8 ] || continue
+  type=$5 code=$6 value=$7
+  [ "$type" = 1 ] || continue
+  case "$code" in $KEY_COPY|$KEY_RESTART) ;; *) continue ;; esac
+  now=$(date +%s)
+  if [ "$value" = 1 ]; then eval "down_$code=$now"; continue; fi
+  [ "$value" = 0 ] || continue
+  eval "t=\${down_$code:-}"; [ -n "$t" ] || continue
+  held=$((now - t)); eval "down_$code="
+  case "$code" in
+  $KEY_COPY)
+    # Confirms only a key already handed over (ts210-pair-take made "taken"), never in advance.
+    if [ $held -lt 5 ] && [ -e /run/ts210-pair.active ] && [ -d /run/ts210-pair/taken ]; then
+      : > /run/ts210-pair.confirm; logger -t buttons "USB Copy pressed: confirms the key waiting in pairing mode"
+    elif [ $held -ge 5 ]; then logger -t buttons "USB Copy held ${held}s: key pairing mode"; /usr/libexec/ts210-pair start &
+    else logger -t buttons "USB Copy pressed (${held}s; hold 5 s for key pairing)"; fi ;;
+  $KEY_RESTART)
+    if [ $held -ge 10 ]; then
+      logger -p daemon.warn -t buttons "Reset held ${held}s: erasing saved settings and rebooting"
+      cmd "buzzer long"
+      /usr/sbin/ts210-config reset --yes && { sleep 2; reboot; }
+    else logger -t buttons "Reset pressed (${held}s; hold 10 s to erase the saved settings)"; fi ;;
+  esac
+done

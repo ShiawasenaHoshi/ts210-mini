@@ -1,0 +1,66 @@
+#!/bin/sh
+# Whitelist firewall built from /etc/ts210.conf: SSH, SMB, NFSv4 and rsync only from LAN_NETS;
+# outgoing traffic only to LAN_NETS (no internet at all). Enabled with FIREWALL=1.
+. /etc/ts210.conf
+LAN_NETS=${FW_NETS:-$LAN_NETS}   # FW_NETS: override for tests
+# Network of an a.b.c.d/nn address (nft wants host bits zero). Plain arithmetic only: this busybox
+# awk has no math library (no ^, no %), it fails with "Math support is not compiled in".
+net_of() { echo "$1" | awk -F'[./]' 'NF == 5 {
+  n = (($1*256 + $2)*256 + $3)*256 + $4; b = 1; for (i = 0; i < 32 - $5; i++) b *= 2
+  n = int(n / b) * b; a = int(n / 16777216); n -= a * 16777216; c = int(n / 65536); n -= c * 65536
+  d = int(n / 256); n -= d * 256
+  printf "%d.%d.%d.%d/%d\n", a, c, d, n, $5 }'; }
+gen() {
+  nets=$(for n in $LAN_NETS; do net_of "$n"; done | sort -u | tr '\n' ' ' | sed 's/ $//; s/ /, /g')
+  # SSH from the fallback subnet is always allowed, whatever LAN_NETS says: a wrong LAN_NETS
+  # must not lock out the direct cable too.
+  fb=$(net_of "$FALLBACK_IP"); fb=${fb:-192.168.77.0/24}
+  [ -n "$nets" ] || nets="10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"
+  # Link-local (169.254/16, a LAN without DHCP) is like the cable: SSH always, mDNS for ts210.local.
+  # Separate rules: one nft set must not hold overlapping prefixes (192.168.77.0/24 in 192.168.0.0/16).
+  ll=169.254.0.0/16
+  pair=""
+  # Key pairing mode (ts210-pair, button on the box): port 2222 while it is open.
+  [ -e /run/ts210-pair.active ] && pair="ip saddr { $nets } tcp dport 2222 accept
+    ip saddr { $fb, $ll } tcp dport 2222 accept"
+  # Only the ports of the services that are on (ts210.conf): a disabled service is not reachable
+  # even if something starts listening.
+  ports=22; [ "${SMB:-1}" = 1 ] && ports="$ports, 445"; [ "${RSYNC:-1}" = 1 ] && ports="$ports, 873"
+  [ "${NFS:-0}" = 1 ] && ports="$ports, 2049"
+  cat <<RULES
+flush ruleset
+table ip filter {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    iif lo accept
+    ct state established,related accept
+    icmp type echo-request accept
+    ip saddr { $nets } tcp dport { $ports } accept
+    ip saddr { $fb, $ll } tcp dport 22 accept
+    ip saddr { $nets } udp dport 5353 accept
+    ip saddr { $fb, $ll } udp dport 5353 accept
+    $pair
+  }
+  chain output {
+    type filter hook output priority 0; policy drop;
+    oif lo accept
+    ct state established,related accept
+    ip daddr { $nets } accept
+    ip daddr { $fb, $ll } accept
+    ip daddr 224.0.0.251 udp dport 5353 accept
+  }
+}
+RULES
+}
+case "$1" in
+start)
+  mkdir -p /run/ts210; rm -f /run/ts210/fw-ok
+  gen > /run/nftables.conf
+  if [ "$FIREWALL" != 1 ]; then : > /run/ts210/fw-ok
+  elif nft -f /run/nftables.conf; then : > /run/ts210/fw-ok
+  else logger -p daemon.crit -t firewall "ruleset failed to load: file services stay off"; /usr/libexec/ts210-alert firewall-failed
+  fi ;;
+gen)    gen ;;
+stop)   nft flush ruleset ;;
+esac
+exit 0

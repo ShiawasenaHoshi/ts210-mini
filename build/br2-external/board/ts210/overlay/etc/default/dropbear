@@ -1,0 +1,2 @@
+# Keys only, no password logins.
+DROPBEAR_ARGS="-s"

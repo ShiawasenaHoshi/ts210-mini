@@ -1,0 +1,17 @@
+#!/bin/sh
+# Test helper: smartctl with the REAL output format of the Toshiba disks (columns as on the NAS).
+# FAKE_LIFE: LifeTime of the last extended test; FAKE_POH: Power_On_Hours now; FAKE_EMPTY=1: no table.
+case "$1" in
+-H) echo "SMART overall-health self-assessment test result: PASSED" ;;
+-c) echo "Self-test execution status:      (   0)	The previous self-test routine completed" ;;
+-l) echo "Num  Test_Description    Status                  Remaining  LifeTime(hours)  LBA_of_first_error"
+    printf '# 1  Extended offline    Completed without error       00%%     %s         -\n' "${FAKE_LIFE:-13700}"
+    echo "# 2  Short offline       Completed without error       00%       100         -" ;;
+-A) [ -n "${FAKE_EMPTY:-}" ] && exit 0
+    echo "ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE"
+    echo "  5 Reallocated_Sector_Ct   0x0033   100   100   005    Pre-fail  Always       -       0"
+    printf '  9 Power_On_Hours          0x0032   098   098   000    Old_age   Always       -       %s\n' "${FAKE_POH:-13710}"
+    echo "197 Current_Pending_Sector  0x0022   100   100   000    Old_age   Always       -       0"
+    echo "198 Offline_Uncorrectable   0x0008   100   100   000    Old_age   Offline      -       0" ;;
+*) exec smartctl "$@" ;;
+esac

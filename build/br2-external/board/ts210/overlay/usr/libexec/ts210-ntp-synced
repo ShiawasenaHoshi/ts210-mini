@@ -1,0 +1,5 @@
+#!/bin/sh
+# busybox ntpd hook: keep the RTC in step once the clock is synced.
+. /etc/ts210.conf
+[ "$1" = stratum ] && [ -c /dev/rtc0 ] && TZ="$RTC_TZ" hwclock -w -l
+exit 0

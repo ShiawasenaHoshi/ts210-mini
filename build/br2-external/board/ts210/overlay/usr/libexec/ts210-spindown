@@ -1,0 +1,57 @@
+#!/bin/sh
+# Software standby (like hd-idle). Found on the NAS 2026-12-20: the Toshiba DT01ACA300 disks accept
+# the ATA standby timer (hdparm -S) but never act on it (14 idle minutes, still active/idle), while
+# "hdparm -y" puts them to sleep at once and nothing wakes them. So: a disk whose I/O counters did
+# not change for IDLE seconds gets one "hdparm -y". The counters are read from /sys (no disk access;
+# SMART checks by smartd -n standby are pass-through commands and are not counted).
+# Every HEAT seconds it also reads the temperature of each awake disk (smartctl -n standby never
+# wakes one): DISK_HOT or more on two checks in a row -> clean poweroff, before the disk cooks.
+#   ts210-spindown [IDLE_SECONDS [STEP_SECONDS [HEAT_SECONDS]]]   default IDLE from SPINDOWN (hdparm -S units)
+. /etc/ts210.conf
+S=${SPINDOWN:-120}
+if [ "$S" -ge 1 ] && [ "$S" -le 240 ]; then def=$((S * 5)); else def=600; fi
+[ "$S" -gt 0 ] || def=0   # SPINDOWN=0: never spin down, only watch the temperature
+IDLE=${1:-$def} STEP=${2:-30} HEAT=${3:-120} HOT=${DISK_HOT:-60}
+up() { cut -d. -f1 /proc/uptime; }
+next_heat=0
+heat_check() {
+  for s in /sys/block/sd[a-z]; do
+    [ -e "$s/stat" ] || continue
+    d=${s##*/}
+    # Attribute 194 raw value, e.g. "41 (Min/Max 20/50)" -> 41. Empty when asleep or no SMART.
+    t=$(smartctl -n standby -A "/dev/$d" 2>/dev/null | awk '$1 == 194 { print $10; exit }')
+    case "$t" in ''|*[!0-9]*) eval "hot_$d=0"; continue ;; esac
+    if [ "$t" -lt "$HOT" ]; then eval "hot_$d=0"; continue; fi
+    eval "n=\$((\${hot_$d:-0} + 1)); hot_$d=\$n"
+    logger -p daemon.crit -t thermal "$d at $t C (limit $HOT C), check $n of 2"
+    if [ "$n" -ge 2 ]; then
+      logger -p daemon.crit -t thermal "$d overheated: powering off"
+      [ -p /run/ts210d.cmd ] && timeout 3 sh -c "printf 'poweroff-guard\\n' > /run/ts210d.cmd" 2>/dev/null
+      poweroff
+      exit 0
+    fi
+  done
+}
+while :; do
+  now=$(up)
+  if [ "$HOT" -gt 0 ] && [ "$now" -ge "$next_heat" ]; then next_heat=$((now + HEAT)); heat_check; fi
+  [ "$IDLE" -gt 0 ] || { sleep "$STEP"; continue; }
+  for s in /sys/block/sd[a-z]; do
+    [ -e "$s/stat" ] || continue
+    d=${s##*/}
+    io=$(awk '{ print $1 + $5 }' "$s/stat")          # reads + writes completed
+    eval "last=\${io_$d:-} since=\${since_$d:-$now} slept=\${slept_$d:-0}"
+    if [ "$io" != "$last" ]; then
+      eval "io_$d=$io since_$d=$now slept_$d=0"
+    elif [ "$slept" = 0 ] && [ $((now - since)) -ge "$IDLE" ]; then
+      # A SMART self-test does not move the I/O counters; standby would abort it.
+      if smartctl -c "/dev/$d" 2>/dev/null | grep -qi 'in progress'; then
+        eval "since_$d=$now"; continue
+      fi
+      if hdparm -y "/dev/$d" >/dev/null 2>&1; then logger -t spindown "$d idle $((now - since))s: spun down"
+      else logger -p daemon.warn -t spindown "$d: hdparm -y failed"; fi
+      eval "slept_$d=1"
+    fi
+  done
+  sleep "$STEP"
+done

@@ -1,0 +1,277 @@
+#!/bin/sh
+# Settings of this NAS, changed over SSH and kept on the flash (RootFS2, unused by this system).
+#
+#   ts210-config show              defaults, local changes and the effective values
+#   ts210-config set KEY=VALUE...  change settings in /etc/ts210.local (KEY must exist in ts210.conf)
+#   ts210-config unset KEY...      back to the default
+#   ts210-config edit              edit /etc/ts210.local with vi (checked before it is kept)
+#   ts210-config save              write ts210.local, SSH keys, SMB users and the SSH host key to the flash
+#   ts210-config apply [net]       reload the firewall [and the network]; the rest needs a reboot
+#   ts210-config load              (boot, S02ts210-config) restore saved files from the flash
+#   ts210-config status            what is on the flash
+#   ts210-config reset --yes       erase the saved settings: defaults after the next boot
+#   ts210-config smb-user add|del NAME, smb-user list   SMB users (password asked, or one line on stdin)
+#   ts210-config key add 'ssh-ed25519 AAAA... name' | key list | key del N   SSH keys of root
+#   ts210-config time EPOCH        set the clock and the RTC (make settime does it from your computer)
+#
+# Flash layout: two slots, the first two erase blocks of RootFS2. A save goes to the slot that does
+# NOT hold the newest copy, is read back and checked; a power cut mid-save leaves the other slot
+# intact. Slot = header line padded to 512 bytes ("TS210CFG1 SEQ LEN SHA256"), then a tar.gz.
+# Reset recovery rewrites RootFS2 with the QTS copy: no valid slot = defaults.
+set -eu
+CONF=/etc/ts210.conf LOCAL=/etc/ts210.local
+FILES="etc/ts210.local root/.ssh/authorized_keys etc/ksmbd/ksmbdpwd.db etc/ts210.revoked etc/dropbear/dropbear_ed25519_host_key"
+HOSTKEY=/etc/dropbear/dropbear_ed25519_host_key
+PWDDB=/etc/ksmbd/ksmbdpwd.db
+# Keys removed with "key del" (base64 part, one per line): kept out even if the image has them,
+# so a stolen computer's key stays locked out after reboots and updates.
+REVOKED=/etc/ts210.revoked
+MAGIC=TS210CFG1 HDR=512
+T=/tmp/ts210-config.$$
+die() { echo "ts210-config: $*" >&2; logger -p daemon.err -t ts210-config "$*" 2>/dev/null || true; exit 1; }
+log() { echo "ts210-config: $*"; logger -t ts210-config "$*" 2>/dev/null || true; }
+cleanup() { rm -rf "$T"; }
+trap cleanup EXIT
+
+dev() { awk -F: '/"RootFS2"/ {print "/dev/" $1}' /proc/mtd; }
+esize() { cat "/sys/class/mtd/$(basename "$1")/erasesize"; }
+
+# Keys that exist in the defaults (the only ones ts210.local may set).
+known() { grep -E '^[A-Z][A-Z0-9_]*=' "$CONF" | cut -d= -f1 | sort -u; }
+# ts210.local: comments, blank lines and KEY=VALUE lines of known keys only. A value is one word
+# or one single-quoted string, so sourcing the file can only assign variables, never run anything
+# ("SMB=1 reboot" would run reboot). Then every value is checked for its meaning: a typo must not
+# lock the owner out after the next boot.
+is_ip()   { echo "$1" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' && ! echo "$1" | tr . '\n' | awk '$1 > 255 {x = 1} END {exit !x}'; }
+is_cidr() { case "$1" in */*) is_ip "${1%/*}" && echo "${1#*/}" | grep -qE '^([0-9]|[12][0-9]|3[0-2])$';; *) return 1;; esac; }
+words()   { # CHECK VALUE [allow-empty]
+  [ -n "$2" ] || [ "${3:-}" = empty ] || return 1
+  for w in $2; do "$1" "$w" || return 1; done
+}
+is_host() { is_ip "$1" || is_cidr "$1"; }
+check_value() { # KEY VALUE
+  case "$1" in
+  IP)          [ "$2" = dhcp ] || is_cidr "$2" ;;
+  FALLBACK_IP) is_cidr "$2" ;;
+  GATEWAY)     [ -z "$2" ] || is_ip "$2" ;;
+  MAC)         [ -z "$2" ] || echo "$2" | grep -qE '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$' ;;
+  HOSTNAME)    echo "$2" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' ;;
+  LAN_NETS)    words is_cidr "$2" ;;
+  NFS_HOSTS|WRITE_HOSTS) words is_host "$2" empty ;;
+  LOG_HOST) [ -z "$2" ] || is_ip "$2" ;;
+  NTP_SERVER)  [ -z "$2" ] || is_ip "$2" ;;
+  SPINDOWN|DISK_WAIT|DISKS_EXPECTED|IDLE_POWEROFF|HOT_SHUTDOWN|DISK_HOT|STATLOG|NIC_RX_RING) echo "$2" | grep -qE '^[0-9]+$' ;;
+  FIREWALL|DISKS_RO|PIC_WOL_CMDS|QUIET|SMB|NFS|RSYNC|SMB_GUEST|LINKLOCAL|MDNS) echo "$2" | grep -qE '^[01]$' ;;
+  SHARES|SHARES_RW|SMB_GUEST_SHARES|SMB_WRITE_USERS) for w in $2; do echo "$w" | grep -qE '^[A-Za-z0-9._-]+$' || return 1; done ;;
+  AUTOPOWER)   [ "$2" = on ] || [ "$2" = off ] ;;
+  *)           true ;;
+  esac
+}
+check_local() { # FILE
+  f=$1
+  if grep -q "$(printf '\r')" "$f"; then echo "Windows line ends (CR) in $f" >&2; return 1; fi
+  bad=$(grep -vE '^[[:space:]]*(#.*)?$' "$f" | grep -vE "^[A-Z][A-Z0-9_]*=('[^']*'|[A-Za-z0-9_.:/,@%+=-]*)\$" || true)
+  [ -z "$bad" ] || { printf 'not KEY=word or KEY='"'"'text'"'"': %s\n' "$bad" >&2; return 1; }
+  sh -n "$f" || return 1
+  grep -E '^[A-Z][A-Z0-9_]*=' "$f" > "$f.kv" || true
+  while IFS= read -r l; do
+    k=${l%%=*} v=${l#*=}; v=${v#\'}; v=${v%\'}
+    known | grep -qx "$k" || { echo "unknown setting: $k" >&2; rm -f "$f.kv"; return 1; }
+    check_value "$k" "$v" || { echo "bad value for $k: '$v'" >&2; rm -f "$f.kv"; return 1; }
+  done < "$f.kv"
+  rm -f "$f.kv"
+}
+quote() { case "$1" in *"'"*) die "a value may not contain a single quote";; esac; printf "'%s'" "$1"; }
+has_keys() { grep -qE '^(ssh-(ed25519|rsa)|ecdsa-sha2-|sk-)' "$1" 2>/dev/null; }
+KEYRE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+=*( [^[:cntrl:]]*)?$'
+unsaved() { : > /run/ts210-config.unsaved; }
+
+# Read slot N: prints "SEQ" and leaves the payload in $T/slotN.tgz if valid.
+read_slot() { # DEV N
+  d=$1 n=$2 es=$(esize "$1")
+  mkdir -p "$T"
+  dd if="$d" of="$T/raw$n" bs="$es" skip="$n" count=1 2>/dev/null || return 1
+  set -- $(head -c $HDR "$T/raw$n" | head -n 1 | tr -cd 'A-Za-z0-9 \n')
+  [ "${1:-}" = $MAGIC ] && [ $# = 4 ] || return 1
+  seq=$2 len=$3 sum=$4
+  case "$seq$len" in *[!0-9]*) return 1;; esac
+  [ "$len" -gt 0 ] && [ "$len" -le $((es - HDR)) ] || return 1
+  tail -c +$((HDR + 1)) "$T/raw$n" | head -c "$len" > "$T/slot$n.tgz"
+  [ "$(sha256sum < "$T/slot$n.tgz" | cut -d' ' -f1)" = "$sum" ] || return 1
+  echo "$seq"
+}
+# Newest valid slot: prints "N SEQ", or nothing.
+newest() { # DEV
+  best=""; bseq=-1
+  for n in 0 1; do
+    if s=$(read_slot "$1" $n); then [ "$s" -gt "$bseq" ] && { best=$n; bseq=$s; }; fi
+  done
+  [ -n "$best" ] && echo "$best $bseq"
+  return 0
+}
+
+cmd=${1:-show}; [ $# -gt 0 ] && shift
+case "$cmd" in
+show)
+  echo "# defaults: $CONF"
+  echo "# local changes ($LOCAL):"
+  if [ -s "$LOCAL" ]; then sed 's/^/  /' "$LOCAL"; else echo "  (none)"; fi
+  echo "# effective values:"
+  ( . "$CONF"; for k in $(known); do eval "printf '  %s=%s\n' $k \"\${$k}\""; done )
+  [ -f /run/ts210-config.unsaved ] && echo "# NOTE: changes not saved to the flash yet (ts210-config save)"
+  exit 0
+  ;;
+set|unset)
+  [ $# -gt 0 ] || die "usage: ts210-config $cmd KEY=VALUE..."
+  mkdir -p "$T"; touch "$LOCAL"; cp "$LOCAL" "$T/new"
+  for a in "$@"; do
+    if [ "$cmd" = set ]; then k=${a%%=*}; v=${a#*=}; [ "$k" != "$a" ] || die "not KEY=VALUE: $a"
+    else k=$a; fi
+    echo "$k" | grep -qE '^[A-Z][A-Z0-9_]*$' && known | grep -qx "$k" || die "unknown setting: $k (see ts210-config show)"
+    grep -v "^$k=" "$T/new" > "$T/new2" || true; mv "$T/new2" "$T/new"
+    [ "$cmd" = set ] && echo "$k=$(quote "$v")" >> "$T/new"
+  done
+  check_local "$T/new" || die "rejected, nothing changed"
+  cp "$T/new" "$LOCAL"; : > /run/ts210-config.unsaved
+  log "$cmd $*: changed in RAM only. Test first (ts210-config apply [net], then a NEW ssh session), then: ts210-config save"
+  ;;
+edit)
+  mkdir -p "$T"; touch "$LOCAL"; cp "$LOCAL" "$T/new"
+  ${EDITOR:-vi} "$T/new"
+  check_local "$T/new" || die "rejected, $LOCAL unchanged"
+  cp "$T/new" "$LOCAL"; : > /run/ts210-config.unsaved
+  log "edited in RAM only. Test first (ts210-config apply [net], new ssh session), then: ts210-config save"
+  ;;
+save)
+  D=$(dev); [ -n "$D" ] || die "RootFS2 not found in /proc/mtd"
+  ES=$(esize "$D")
+  [ -f "$LOCAL" ] && { check_local "$LOCAL" || die "$LOCAL is invalid, not saving"; }
+  mkdir -p "$T"
+  list=""; for f in $FILES; do [ -f "/$f" ] && list="$list $f"; done
+  [ -n "$list" ] || die "nothing to save"
+  has_keys /root/.ssh/authorized_keys || die "/root/.ssh/authorized_keys has no SSH key: not saving (would lock you out)"
+  (cd / && tar -cf - $list) | gzip -9 > "$T/p.tgz"
+  # No pipefail in ash: check the archive holds every file.
+  [ "$(gunzip -c "$T/p.tgz" | tar -tf - | sort | tr '\n' ' ')" = "$(echo $list | tr ' ' '\n' | sort | tr '\n' ' ')" ] \
+    || die "archive incomplete, not saving"
+  len=$(wc -c < "$T/p.tgz"); [ "$len" -le $((ES - HDR)) ] || die "settings too big ($len bytes)"
+  set -- $(newest "$D"); cur=${1:-1} seq=$(( ${2:-0} + 1 ))
+  n=$((1 - cur))
+  { printf '%s %s %s %s' $MAGIC "$seq" "$len" "$(sha256sum < "$T/p.tgz" | cut -d' ' -f1)"
+    head -c $((HDR - 1)) /dev/zero | tr '\0' ' ' ; } | head -c $((HDR - 1)) > "$T/slot"
+  echo >> "$T/slot"; cat "$T/p.tgz" >> "$T/slot"
+  flash_erase -q "$D" $((n * ES)) 1 || die "erase failed (write-protected? see dmesg)"
+  dd if="$T/slot" of="$D" bs="$ES" seek="$n" conv=notrunc 2>/dev/null || die "write failed"
+  s=$(read_slot "$D" $n) && [ "$s" = "$seq" ] && cmp -s "$T/slot$n.tgz" "$T/p.tgz" \
+    || die "read-back of slot $n failed: the previous save (if any) is still valid"
+  rm -f /run/ts210-config.unsaved
+  log "saved to $D slot $n (#$seq, $len bytes):$list"
+  ;;
+load)
+  D=$(dev); [ -n "$D" ] || { log "no RootFS2: defaults"; exit 0; }
+  set -- $(newest "$D")
+  [ $# = 2 ] || { log "no saved settings on the flash: defaults"; exit 0; }
+  mkdir -p "$T/x"
+  gunzip -c "$T/slot$1.tgz" | tar -xf - -C "$T/x" || die "slot $1 does not unpack: defaults"
+  if [ -f "$T/x/etc/ts210.local" ] && ! check_local "$T/x/etc/ts210.local"; then
+    logger -p daemon.err -t ts210-config "saved ts210.local invalid: ignored, defaults"
+    rm -f "$T/x/etc/ts210.local"
+  fi
+  [ -f "$T/x/etc/ts210.local" ] && cp "$T/x/etc/ts210.local" "$LOCAL"
+  [ -f "$T/x$PWDDB" ] && { mkdir -p "$(dirname $PWDDB)"; cp "$T/x$PWDDB" $PWDDB; chmod 600 $PWDDB; }
+  # The NAS makes its SSH host key itself on the first boot (ts210-svc); the saved one keeps it the same.
+  [ -s "$T/x$HOSTKEY" ] && { mkdir -p "$(dirname $HOSTKEY)"; cp "$T/x$HOSTKEY" $HOSTKEY; chmod 600 $HOSTKEY; }
+  # SSH keys: the image's keys always stay (a key changed in a new build must not be replaced by
+  # an old saved copy); saved keys are added to them.
+  if has_keys "$T/x/root/.ssh/authorized_keys"; then
+    mkdir -p /root/.ssh
+    cat /root/.ssh/authorized_keys "$T/x/root/.ssh/authorized_keys" 2>/dev/null | awk 'NF && !seen[$0]++' > "$T/ak"
+    cp "$T/ak" /root/.ssh/authorized_keys
+  fi
+  if [ -s "$T/x$REVOKED" ]; then
+    cp "$T/x$REVOKED" $REVOKED
+    # Never remove the last key: a broken revocation list must not lock everyone out.
+    awk 'NR == FNR { r[$1] = 1; next } !($2 in r)' $REVOKED /root/.ssh/authorized_keys > "$T/ak2"
+    if has_keys "$T/ak2"; then cp "$T/ak2" /root/.ssh/authorized_keys
+    else logger -p daemon.err -t ts210-config "revocation list would remove every key: ignored"; fi
+  fi
+  [ -f /root/.ssh/authorized_keys ] && chmod 600 /root/.ssh/authorized_keys
+  log "loaded saved settings #$2 from slot $1"
+  ;;
+status)
+  D=$(dev); [ -n "$D" ] || die "RootFS2 not found"
+  for n in 0 1; do
+    if s=$(read_slot "$D" $n); then echo "slot $n: #$s, $(wc -c < "$T/slot$n.tgz") bytes: $(gunzip -c "$T/slot$n.tgz" | tar -tf - | tr '\n' ' ')"
+    else echo "slot $n: empty or invalid"; fi
+  done
+  ;;
+apply)
+  # Firewall and network can change live; disks, shares and services only at boot (reboot).
+  /etc/init.d/S80ts210-firewall start
+  /etc/init.d/S01syslogd restart >/dev/null 2>&1 || true   # LOG_HOST
+  [ -f /run/ts210/fw-ok ] || die "firewall did not load (see logread); file services stay off"
+  # Shares (SHARES, SHARES_RW, SMB_GUEST_SHARES): rebuild and reload; rsync rereads its config per connection.
+  if [ -f /run/ts210/data-ready ]; then /usr/libexec/ts210-shares; ksmbd.control -r >/dev/null 2>&1 || true; fi
+  if [ "${1:-}" = net ]; then
+    log "restarting the network in the background (SSH may drop; FALLBACK_IP stays the same)"
+    nohup /etc/init.d/S41ts210-net restart > /dev/null 2>&1 < /dev/null &
+  else
+    echo "ts210-config: firewall, log target and shares reloaded. Network: ts210-config apply net. Disks, services: reboot."
+  fi
+  ;;
+smb-user)
+  sub=${1:-list}; name=${2:-}
+  case "$sub" in
+  list) [ -s $PWDDB ] && cut -d: -f1 $PWDDB || echo "(no SMB users)"; exit 0 ;;
+  add|del) echo "$name" | grep -qE '^[a-z_][a-z0-9_-]{0,31}$' || die "user name: lowercase letters, digits, - and _" ;;
+  *) die "usage: ts210-config smb-user add|del NAME | list" ;;
+  esac
+  mkdir -p /etc/ksmbd
+  if [ "$sub" = add ]; then
+    if [ -t 0 ]; then ksmbd.adduser -P $PWDDB -a "$name" || ksmbd.adduser -P $PWDDB -u "$name" || die "failed"
+    else IFS= read -r pw || true; [ -n "$pw" ] || die "empty password"
+      ksmbd.adduser -P $PWDDB -a "$name" -p "$pw" >/dev/null 2>&1 || ksmbd.adduser -P $PWDDB -u "$name" -p "$pw" >/dev/null 2>&1 || die "failed"
+    fi
+  else
+    # Not ksmbd.adduser -d: it refuses a user still named in ksmbd.conf (every write list).
+    grep -q "^$name:" $PWDDB 2>/dev/null || die "no such user: $name"
+    grep -v "^$name:" $PWDDB > $PWDDB.new; mv $PWDDB.new $PWDDB
+  fi
+  chmod 600 $PWDDB
+  # Write lists name the SMB users: rebuild the share configs, then reload ksmbd.
+  [ -f /run/ts210/data-ready ] && /usr/libexec/ts210-shares
+  ksmbd.control -r >/dev/null 2>&1 || true
+  unsaved; log "smb-user $sub $name: active now; keep it after a reboot: ts210-config save"
+  ;;
+key)
+  sub=${1:-list}; mkdir -p /root/.ssh; AK=/root/.ssh/authorized_keys
+  case "$sub" in
+  list) touch $AK; awk '{ printf "%d  %s ... %s\n", NR, $1, $NF }' $AK; exit 0 ;;
+  add) k=${2:-}; [ -n "$k" ] || IFS= read -r k || true
+    [ "$(printf '%s\n' "$k" | wc -l)" = 1 ] && printf '%s\n' "$k" | grep -qE "$KEYRE" || die "not one public key line (ssh-ed25519 AAAA... comment)"
+    grep -qxF "$k" $AK 2>/dev/null || printf '%s\n' "$k" >> $AK
+    b=$(printf '%s' "$k" | cut -d' ' -f2)
+    [ -f $REVOKED ] && { grep -vxF "$b" $REVOKED > "$T.rv" || true; cat "$T.rv" > $REVOKED; rm -f "$T.rv"; } ;;
+  del) n=${2:-}; echo "$n" | grep -qE '^[0-9]+$' || die "usage: ts210-config key del N (see key list)"
+    awk -v n="$n" 'NR != n' $AK > "$T.ak" && has_keys "$T.ak" || { rm -f "$T.ak"; die "refused: that would leave no key at all"; }
+    b=$(awk -v n="$n" 'NR == n {print $2}' $AK)
+    cat "$T.ak" > $AK; rm -f "$T.ak"
+    [ -n "$b" ] && { grep -qxF "$b" $REVOKED 2>/dev/null || echo "$b" >> $REVOKED; } ;;
+  *) die "usage: ts210-config key add 'KEY' | list | del N" ;;
+  esac
+  chmod 600 $AK; unsaved; log "key $sub done; keep it after a reboot: ts210-config save"
+  ;;
+time)
+  e=${1:-}; echo "$e" | grep -qE '^[0-9]{10}$' || die "usage: ts210-config time EPOCH-SECONDS"
+  date -s "@$e" >/dev/null || die "date failed"
+  ( . "$CONF"; TZ="$RTC_TZ" hwclock -w -l ) || die "RTC write failed"
+  log "clock set to $(date) and written to the RTC"
+  ;;
+reset)
+  [ "${1:-}" = --yes ] || die "this erases the saved settings: ts210-config reset --yes"
+  D=$(dev); [ -n "$D" ] || die "RootFS2 not found"
+  flash_erase -q "$D" 0 2 || die "erase failed"
+  log "saved settings erased: defaults after the next boot ($LOCAL in RAM kept until then)"
+  ;;
+*) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

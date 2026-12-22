@@ -1,0 +1,41 @@
+#!/bin/sh
+# TEST ONLY (never in the NAS image): build QNAP-like md arrays on the virtio disks,
+# fill the data array, print a checksum manifest to the console, then power off UNCLEANLY.
+set -e
+# On any failure reboot too, so QEMU (-no-reboot) exits instead of hanging the test.
+trap "echo SETUP-FAILED; reboot -f" EXIT
+log() { echo "SETUP: $*"; }
+# Like QTS 4.2.6: metadata 1.0, bare names, internal bitmap only on md9 and md13.
+C="mdadm --create --run --level=1 --raid-devices=2 --metadata=1.0 --homehost=<none>"
+$C /dev/md9  --name=9  --bitmap=internal --bitmap-chunk=32K /dev/sda1 /dev/sdb1
+$C /dev/md2  --name=2  /dev/sda2 /dev/sdb2
+$C /dev/md0  --name=0  /dev/sda3 /dev/sdb3
+$C /dev/md13 --name=13 --bitmap=internal --bitmap-chunk=32K /dev/sda4 /dev/sdb4
+# ext4 features as QTS makes them.
+mke2fs -F -q -t ext4 -b 4096 -I 256 -O none,has_journal,ext_attr,resize_inode,filetype,extent,flex_bg,sparse_super,large_file,huge_file,uninit_bg,dir_nlink,extra_isize /dev/md0
+mkdir -p /t && mount -t ext4 /dev/md0 /t
+mkdir -p "/t/Music/NEW AGE/Альбом 1" /t/Movie /t/Photo/2019 "/t/Soft/Wii"
+i=0
+for s in 1 7 64 300 1024 2048 4096 9000; do
+  i=$((i+1))
+  dd if=/dev/urandom of="/t/Music/NEW AGE/Альбом 1/трек $i.flac" bs=1k count=$s 2>/dev/null
+  dd if=/dev/urandom of="/t/Photo/2019/IMG_$i.jpg" bs=1k count=$((s/2+1)) 2>/dev/null
+done
+dd if=/dev/urandom of=/t/Movie/film.mkv bs=1M count=24 2>/dev/null
+: > /t/Soft/empty.txt
+mkdir -p /t/Priv /t/.qpkg/CloudBackupSync /t/Movie/Сериал
+echo "private, must not be exported" > /t/Priv/secret.txt
+echo "token=must-not-leak" > /t/.qpkg/CloudBackupSync/config
+dd if=/dev/urandom of="/t/Movie/Сериал/серия 1.mkv" bs=1k count=700 2>/dev/null
+ln -s "../Music" /t/Soft/link-to-music
+# QTS leaves the share folders and their contents world-writable (checked on the NAS: 777).
+chmod -R a+rwX /t/Movie /t/Music /t/Photo /t/Soft
+( cd /t && find . -type f | sort | while IFS= read -r f; do sha256sum "$f"; done ) > /tmp/manifest
+umount /t
+# Second, unclean session: like a real NAS ("not shut down properly", journal needs recovery).
+mount -t ext4 /dev/md0 /t
+echo dirty > /t/unclean-marker
+sync
+echo "SETUP-MANIFEST-BEGIN"; cat /tmp/manifest; echo "SETUP-MANIFEST-END"
+log done
+reboot -f

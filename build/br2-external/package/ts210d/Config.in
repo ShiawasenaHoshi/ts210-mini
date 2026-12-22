@@ -1,0 +1,5 @@
+config BR2_PACKAGE_TS210D
+	bool "ts210d"
+	help
+	  Board daemon for the QNAP TS-210 PIC: fan by temperature,
+	  power button, LEDs, Wake-on-LAN/EuP/RTC setup.

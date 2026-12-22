@@ -1,0 +1,26 @@
+# Added on top of the REAL TS-210 kernel fragment (linux.fragment) to get the QEMU test kernel:
+# same options, same modules (nfsd, ksmbd, crypto...), plus what versatilepb needs.
+CONFIG_ARCH_VERSATILE=y
+CONFIG_PCI=y
+CONFIG_PCI_VERSATILE=y
+CONFIG_VIRTIO_MENU=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_NET=y
+CONFIG_NET_CORE=y
+CONFIG_HW_RANDOM=y
+CONFIG_HW_RANDOM_VIRTIO=y
+CONFIG_SERIAL_AMBA_PL011=y
+CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
+CONFIG_RTC_DRV_PL031=y
+# Disks like the NAS: SATA through libata (AHCI here, sata_mv there); virtio-scsi for hot-unplug tests.
+CONFIG_SATA_AHCI=y
+CONFIG_SCSI_LOWLEVEL=y
+CONFIG_SCSI_VIRTIO=y
+# A PCI watchdog so /dev/watchdog and the watchdog service are exercised.
+CONFIG_I6300ESB_WDT=y
+# RAM-backed MTD with the NAS partition names and sizes, so ts210-update really writes, reads back
+# and rolls back in tests (partitions come from mtdparts= on the QEMU command line).
+CONFIG_MTD_MTDRAM=y
+CONFIG_MTDRAM_TOTAL_SIZE=14336
+CONFIG_MTDRAM_ERASE_SIZE=256
+CONFIG_MTD_CMDLINE_PARTS=y

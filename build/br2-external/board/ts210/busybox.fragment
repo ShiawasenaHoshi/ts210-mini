@@ -1,0 +1,10 @@
+# NTP client to take time from the LAN; hwclock for the S-35390A RTC.
+CONFIG_NTPD=y
+CONFIG_FEATURE_NTPD_CONF=y
+CONFIG_HWCLOCK=y
+CONFIG_WATCHDOG=y
+CONFIG_TIMEOUT=y
+CONFIG_FEATURE_IPC_SYSLOG=y
+CONFIG_LOGREAD=y
+# Link-local address (169.254.x.x) when the network has no DHCP: the NAS stays reachable as ts210.local.
+CONFIG_ZCIP=y

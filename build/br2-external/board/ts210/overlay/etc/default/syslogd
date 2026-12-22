@@ -1,0 +1,5 @@
+# In-RAM log (rotated at 256 KB) and a copy to LOG_HOST (ts210.conf), if set: the log of a long job
+# (ts210-split) then survives a reset. Read at boot before the saved settings are loaded;
+# S02ts210-config and "ts210-config apply" restart syslogd with the saved value.
+. /etc/ts210.conf 2>/dev/null
+SYSLOGD_ARGS="-s 256 -b 1 -L${LOG_HOST:+ -R $LOG_HOST}"

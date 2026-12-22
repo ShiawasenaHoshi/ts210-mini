@@ -1,0 +1,13 @@
+#!/bin/sh
+# Forced command of the pairing SSH server (runs as user "pair"): take at most 8 KiB from stdin
+# and hand it to ts210-pair (root), which checks it and waits for the owner's button press.
+D=/run/ts210-pair
+[ -d $D ] && [ -w $D ] || { echo "pairing is not open"; exit 1; }
+# mkdir is atomic: of two senders at the same moment exactly one gets through.
+if ! mkdir $D/taken 2>/dev/null; then
+  echo "REFUSED: another key is already waiting for confirmation."
+  echo "If that was not you, do NOT press the button on the NAS: the mode closes by itself."
+  exit 1
+fi
+head -c 8192 > $D/key.tmp && mv $D/key.tmp $D/key
+echo "received. Now press USB Copy on the NAS briefly within 60 s to confirm (two beeps = done)."

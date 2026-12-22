@@ -1,0 +1,21 @@
+--- a/src/mcsock.c
++++ b/src/mcsock.c
+@@ -35,6 +35,7 @@
+ #include <sys/socket.h>
+ #include <errno.h>
+ #include <string.h>
++#include <stdlib.h>
+ #include <unistd.h>
+ 
+ #include "libmdnsd/mdnsd.h"
+@@ -56,6 +57,10 @@
+ 	for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+ 		if (ifa->ifa_addr != NULL && ifa->ifa_addr->sa_family == AF_INET &&
+ 			strcmp(ifname, ifa->ifa_name) == 0) {
++			/* ts210: never pick the fixed fallback address (see addr.c) */
++			if (getenv("MDNSD_IGNORE_IPV4") &&
++			    ((struct sockaddr_in*)ifa->ifa_addr)->sin_addr.s_addr == inet_addr(getenv("MDNSD_IGNORE_IPV4")))
++				continue;
+ 			addr = ((struct sockaddr_in*)ifa->ifa_addr)->sin_addr;
+ 			break;
+ 		}

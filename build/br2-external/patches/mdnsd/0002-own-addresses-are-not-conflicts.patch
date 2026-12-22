@@ -1,0 +1,52 @@
+--- a/libmdnsd/mdnsd.c
++++ b/libmdnsd/mdnsd.c
+@@ -29,6 +29,7 @@
+ 
+ #include "mdnsd.h"
+ #include <string.h>
++#include <ifaddrs.h>
+ #include <stdlib.h>
+ #include <stdbool.h>
+ #include <time.h>
+@@ -859,6 +860,23 @@
+ 	d->received_callback_data = data;
+ }
+ 
++/* ts210: true if ip is any IPv4 address of this host. mdnsd announces one address, but its
++ * multicast leaves from the primary one (the fixed fallback on the NAS): that is us, too. */
++static int _is_local_ip(struct in_addr ip)
++{
++	struct ifaddrs *ifa, *i;
++	int found = 0;
++
++	if (getifaddrs(&ifa))
++		return 0;
++	for (i = ifa; i && !found; i = i->ifa_next)
++		if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET &&
++		    ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr == ip.s_addr)
++			found = 1;
++	freeifaddrs(ifa);
++	return found;
++}
++
+ int mdnsd_in(mdns_daemon_t *d, struct message *m, struct in_addr ip, unsigned short port)
+ {
+ 	mdns_record_t *r = NULL;
+@@ -910,7 +928,7 @@
+ 							continue;
+ 
+ 						/* This answer isn't ours, conflict! */
+-						if (!_a_match(&m->an[j], &r->rr)) {
++						if (!_a_match(&m->an[j], &r->rr) && !_is_local_ip(ip)) {
+ 							_conflict(d, r);
+ 							has_conflict = true;
+ 							break;
+@@ -962,7 +980,7 @@
+ 		r = _r_next(d, NULL, m->an[i].name, m->an[i].type);
+ 		if (r && r->unique && r->modified && _a_match(&m->an[i], &r->rr)) {
+ 			/* double check, is this actually from us, looped back? */
+-			if (ip.s_addr == d->addr.s_addr)
++			if (ip.s_addr == d->addr.s_addr || _is_local_ip(ip))
+ 				continue;
+ 			_conflict(d, r);
+ 		}

@@ -1,0 +1,16 @@
+#!/bin/sh
+# Power off after IDLE_POWEROFF minutes without file-service/SSH connections and without disk I/O.
+. /etc/ts210.conf
+idle_min=0; last=""
+while :; do
+  sleep 60
+  conns=$(netstat -tn 2>/dev/null | awk '$6=="ESTABLISHED" && ($4 ~ /:(22|445|873|2049)$/)' | wc -l)
+  io=$(awk '$3 ~ /^sd[a-z]$/ {s+=$4+$8} END{print s+0}' /proc/diskstats)
+  if [ "$conns" -eq 0 ] && [ "$io" = "$last" ]; then idle_min=$((idle_min+1)); else idle_min=0; fi
+  last=$io
+  if [ $idle_min -ge "$IDLE_POWEROFF" ]; then
+    logger -t idle "idle for $idle_min min: powering off"
+    [ -p /run/ts210d.cmd ] && timeout 3 sh -c "echo poweroff-guard > /run/ts210d.cmd" 2>/dev/null
+    poweroff; exit 0
+  fi
+done

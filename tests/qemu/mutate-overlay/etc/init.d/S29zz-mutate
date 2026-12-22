@@ -1,0 +1,14 @@
+#!/bin/sh
+# TEST ONLY (never in the NAS image): make disk 1 newer than disk 2, like a mirror that kept
+# running on one disk while the other was out. Boot with ONLY disk 1 attached.
+# Assembles md0 read-write from disk 1, adds a file, stops cleanly, reboots (QEMU exits).
+trap 'echo MUTATE-FAILED; reboot -f' EXIT
+set -e
+mdadm --assemble --run /dev/md0 /dev/sda3
+mkdir -p /t && mount -t ext4 /dev/md0 /t
+echo "written while disk 2 was missing" > /t/added-while-degraded.txt
+umount /t
+mdadm --stop /dev/md0
+sync
+echo "MUTATE-DONE"
+reboot -f

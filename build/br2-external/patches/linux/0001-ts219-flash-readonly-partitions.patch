@@ -1,0 +1,26 @@
+Mark U-Boot, its environment and NAS Config read-only: only Kernel, RootFS1 (updates) and RootFS2
+(ts210-config settings) may be written.
+
+--- a/arch/arm/boot/dts/marvell/kirkwood-ts219.dtsi
++++ b/arch/arm/boot/dts/marvell/kirkwood-ts219.dtsi
+@@ -48,6 +48,7 @@
+ 				partition@0 {
+ 					reg = <0x00000000 0x00080000>;
+ 					label = "U-Boot";
++					read-only;
+ 				};
+ 
+ 				partition@200000 {
+@@ -66,10 +67,12 @@
+ 				partition@40000 {
+ 					reg = <0x00080000 0x00040000>;
+ 					label = "U-Boot Config";
++					read-only;
+ 				};
+ 				partition@c0000 {
+ 					reg = <0x000c0000 0x00140000>;
+ 					label = "NAS Config";
++					read-only;
+ 				};
+ 			};
+ 		};

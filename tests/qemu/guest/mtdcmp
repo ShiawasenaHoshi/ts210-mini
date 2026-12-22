@@ -1,0 +1,5 @@
+#!/bin/sh
+# mtdcmp NAME FILE: does the MTD partition called NAME start with exactly the bytes of FILE?
+d=/dev/$(awk -F: -v n="\"$1\"" '$0 ~ n {print $1}' /proc/mtd)
+[ -c "$d" ] || exit 2
+head -c "$(wc -c < "$2")" "$d" | cmp -s - "$2"

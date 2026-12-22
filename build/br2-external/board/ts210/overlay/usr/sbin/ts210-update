@@ -1,0 +1,70 @@
+#!/bin/sh
+# Remote update: write a new kernel and system to the flash (Kernel = mtd1, RootFS1 = mtd2).
+#   ts210-update [--reboot] DIR      DIR holds uImage, mtd2-rootfs.bin, SHA256SUMS from one build
+# U-Boot, its environment and NAS Config are read-only in the device tree (RootFS2 holds the
+# ts210-config settings and is not touched here). The current
+# Kernel/RootFS1 are saved to RAM first; on any failure they are written back. Every write is read
+# back and compared. Only then (with --reboot) the box restarts. Last resort: Reset recovery.
+# `make deploy` starts it detached (nohup), but an ssh drop must still not kill it between the
+# kernel and the rootfs write: ignore the signals and keep going; progress goes to syslog too.
+trap '' HUP PIPE INT TERM
+set -eu
+# Never the OOM killer's pick between the rootfs and the kernel write.
+echo -1000 > /proc/self/oom_score_adj 2>/dev/null || true
+REBOOT=0; [ "${1:-}" = --reboot ] && { REBOOT=1; shift; }
+D=$(cd "${1:?usage: ts210-update [--reboot] DIR}" && pwd)
+K=$D/uImage R=$D/mtd2-rootfs.bin
+log() { echo "ts210-update: $*" 2>/dev/null || true; logger -t ts210-update "$*"; }
+die() { echo "ts210-update: $*" >&2; logger -p daemon.err -t ts210-update "$*"; exit 1; }
+mtd_of() { awk -F: -v n="\"$1\"" '$0 ~ n {print "/dev/" $1}' /proc/mtd; }
+mtd_size() { awk -v d="${1#/dev/}:" '$1==d {print $2}' /proc/mtd; }
+
+# 1. Exactly these two files, unchanged since the build (two OK lines, nothing else).
+ok=$(cd "$D" && grep -E '  (uImage|mtd2-rootfs\.bin)$' SHA256SUMS | sha256sum -c - 2>/dev/null | grep -c ': OK$' || true)
+[ "$ok" = 2 ] || die "checksums do not match (or missing): not writing anything"
+# 2. Plausible images: U-Boot legacy header loading at 0x01400000, xz initramfs.
+[ "$(head -c 4 "$K" | od -An -tx1 | tr -d ' \n')" = 27051956 ] || die "uImage is not a U-Boot image"
+# Header bytes 16..23 = load and entry address; 32.. = name. Refuses e.g. a QEMU test kernel.
+[ "$(head -c 24 "$K" | tail -c 8 | od -An -tx1 | tr -d ' \n')" = 0140000001400000 ] || die "uImage does not load at 0x01400000"
+head -c 64 "$K" | tail -c 32 | grep -q '^ts210' || die "uImage is not a ts210 kernel"
+[ "$(head -c 6 "$R" | od -An -tx1 | tr -d ' \n')" = fd377a585a00 ] || die "mtd2-rootfs.bin is not xz"
+MK=$(mtd_of Kernel); MR=$(mtd_of RootFS1)
+[ -n "$MK" ] && [ -n "$MR" ] || die "Kernel/RootFS1 partitions not found in /proc/mtd"
+[ "$(mtd_size "$MK")" = 00200000 ] && [ "$(mtd_size "$MR")" = 00900000 ] || die "unexpected partition sizes: refusing"
+[ "$(wc -c < "$K")" -le $((0x200000)) ] && [ "$(wc -c < "$R")" -le $((0x900000)) ] || die "image too big"
+
+# 3. No file services while writing: on 2026-12-21 a client writing at full speed ran the box out of
+# memory in the middle of flashcp. ts210-svc starts them again when this script is gone.
+stop_files() {
+  mkdir -p /run/ts210; echo $$ > /run/ts210/updating
+  trap 'rm -f /run/ts210/updating' EXIT
+  log "stopping SMB, rsync and NFS for the update"
+  ksmbd.control -s >/dev/null 2>&1 || true
+  killall rsync rpc.mountd 2>/dev/null || true
+  [ ! -e /proc/fs/nfsd/threads ] || rpc.nfsd 0 2>/dev/null || true
+}
+stop_files
+# 4. Save what is on the flash now (11 MiB of RAM) for a rollback.
+cat "$MK" > /tmp/ts210-old-kernel; cat "$MR" > /tmp/ts210-old-rootfs
+rollback() {
+  log "rolling back to the previous Kernel/RootFS1"
+  flashcp /tmp/ts210-old-rootfs "$MR" && flashcp /tmp/ts210-old-kernel "$MK" \
+    && log "rollback done: the box still boots the previous version" \
+    || log "ROLLBACK FAILED: do not reboot; use Reset recovery if the box is power-cycled"
+}
+write() { # FILE DEVICE
+  log "writing $(basename "$1") -> $2"
+  flashcp "$1" "$2" || return 1
+  head -c "$(wc -c < "$1")" "$2" | cmp -s - "$1"      # independent read-back from the chip
+}
+log "updating: kernel $(wc -c < "$K") bytes, rootfs $(wc -c < "$R") bytes"
+if ! write "$R" "$MR" || ! write "$K" "$MK"; then
+  log "write or read-back failed (is the flash still write-protected? see dmesg)"
+  rollback
+  exit 1
+fi
+log "flash written and verified"
+rm -f /tmp/ts210-old-kernel /tmp/ts210-old-rootfs
+# Stay alive until init has stopped everything, so the file services do not come back in between.
+[ $REBOOT = 1 ] && { log "rebooting"; sync; reboot; sleep 60; }
+exit 0

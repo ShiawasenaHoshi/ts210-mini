@@ -1,0 +1,8 @@
+#!/bin/sh
+# As early as possible: tell the PIC to disarm its watchdog (U-Boot arms it with "uart1 0x68").
+# ts210d repeats this later; doing it here covers a slow boot before ts210d is up.
+[ "$1" = start ] || exit 0
+grep -q qnap /proc/device-tree/compatible 2>/dev/null || exit 0   # only on the real board
+[ -c /dev/ttyS1 ] || exit 0
+stty -F /dev/ttyS1 19200 cs8 -cstopb -parenb raw -echo 2>/dev/null && printf '\147' > /dev/ttyS1
+exit 0

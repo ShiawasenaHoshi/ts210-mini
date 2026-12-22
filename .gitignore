@@ -1,0 +1,5 @@
+# Built images, logs, recovery images
+out/
+# Your own flash backup: QNAP's code, your MAC and serial number. Never publish it.
+backup/
+.DS_Store
